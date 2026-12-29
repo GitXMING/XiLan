@@ -37,6 +37,7 @@ impl IfTable {
 pub struct Network {
     previous: HashMap<u64, (u64, u64)>,
     scratch: HashMap<u64, (u64, u64)>,
+    description: String,
     last_sample: Option<Instant>,
 }
 
@@ -46,7 +47,10 @@ impl Network {
         let mut received = 0u64;
         let mut sent = 0u64;
         self.scratch.clear();
-        for row in table.rows().iter().filter(|row| is_physical(row)) {
+        for row in table.rows() {
+            if !is_physical(row, &mut self.description) {
+                continue;
+            }
             let luid = unsafe { row.InterfaceLuid.Value };
             let counters = (row.InOctets, row.OutOctets);
             self.scratch.insert(luid, counters);
@@ -76,7 +80,7 @@ impl Network {
 const HARDWARE_INTERFACE: u8 = 1 << 0;
 const FILTER_INTERFACE: u8 = 1 << 1;
 
-fn is_physical(row: &MIB_IF_ROW2) -> bool {
+fn is_physical(row: &MIB_IF_ROW2, description: &mut String) -> bool {
     let flags = row.InterfaceAndOperStatusFlags._bitfield;
     if row.OperStatus != IfOperStatusUp
         || matches!(
@@ -94,7 +98,13 @@ fn is_physical(row: &MIB_IF_ROW2) -> bool {
         .iter()
         .position(|&unit| unit == 0)
         .unwrap_or(row.Description.len());
-    let description = String::from_utf16_lossy(&row.Description[..end]).to_ascii_lowercase();
+    description.clear();
+    description.extend(
+        char::decode_utf16(row.Description[..end].iter().copied()).map(|ch| {
+            ch.unwrap_or(char::REPLACEMENT_CHARACTER)
+                .to_ascii_lowercase()
+        }),
+    );
     ![
         "hyper-v", "virtual", "vmware", "wintun", "loopback", "npcap",
     ]
@@ -110,6 +120,10 @@ mod tests {
     use super::*;
     use windows::Win32::NetworkManagement::IpHelper::{IF_TYPE_ETHERNET_CSMACD, IF_TYPE_IEEE80211};
     use windows::Win32::NetworkManagement::Ndis::IfOperStatusDown;
+
+    fn is_physical(row: &MIB_IF_ROW2) -> bool {
+        super::is_physical(row, &mut String::new())
+    }
 
     fn adapter(interface_type: u32, flags: u8, description: &str) -> MIB_IF_ROW2 {
         let mut row = MIB_IF_ROW2 {

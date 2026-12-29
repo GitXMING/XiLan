@@ -1,3 +1,5 @@
+use std::fmt::{self, Write};
+
 use windows::Win32::Graphics::Direct2D::Common::{D2D_RECT_F, D2D1_COLOR_F, D2D1_GRADIENT_STOP};
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
@@ -10,19 +12,94 @@ use crate::monitor::MetricsSnapshot;
 use crate::state::{Feedback, ThemeMode};
 
 use super::theme::{Palette, color};
-use super::{Action, Frame, Rect, SIDE_WIDTH};
+use super::{Action, COMPACT_HEIGHT, Frame, Highlight, Rect, SIDE_WIDTH, SUMMARY_WIDTH, reveal};
+
+const SHADOW_OFFSET: f32 = 1.5;
+const SHADOW_SPREAD: f32 = 9.0;
+pub(super) const SHADOW_BOTTOM: f32 = SHADOW_OFFSET + SHADOW_SPREAD;
 
 const GIB: f64 = 1_073_741_824.0;
 const MIB: f64 = 1_048_576.0;
 
+// Keep transient formatting off the heap, including localized cleanup messages.
+struct Label {
+    bytes: [u8; 128],
+    len: usize,
+}
+
+impl Label {
+    fn new() -> Self {
+        Self {
+            bytes: [0; 128],
+            len: 0,
+        }
+    }
+}
+
+impl fmt::Write for Label {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        let end = self.len + text.len();
+        self.bytes
+            .get_mut(self.len..end)
+            .ok_or(fmt::Error)?
+            .copy_from_slice(text.as_bytes());
+        self.len = end;
+        Ok(())
+    }
+}
+
+impl std::ops::Deref for Label {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        std::str::from_utf8(&self.bytes[..self.len]).expect("labels contain complete UTF-8 strings")
+    }
+}
+
+impl fmt::Display for Label {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.pad(self)
+    }
+}
+
+macro_rules! label {
+    ($($args:tt)*) => {{
+        let mut text = Label::new();
+        write!(text, $($args)*).expect("bounded metric label");
+        text
+    }};
+}
+
 pub struct Foreground {
+    factory: IDWriteFactory,
+    fonts: Fonts,
+    layouts: Vec<Option<TextLayout>>,
+    brushes: Option<Brushes>,
+}
+
+struct TextLayout {
+    text: [u16; 64],
+    format: IDWriteTextFormat,
+    width: f32,
+    height: f32,
+    layout: IDWriteTextLayout,
+}
+
+struct Fonts {
+    figures: IDWriteTypography,
     label: IDWriteTextFormat,
     brand: IDWriteTextFormat,
     compact: IDWriteTextFormat,
     number: IDWriteTextFormat,
     large: IDWriteTextFormat,
     small: IDWriteTextFormat,
+    detail_value: IDWriteTextFormat,
+    side_label: IDWriteTextFormat,
+    side_value: IDWriteTextFormat,
+    side_caption: IDWriteTextFormat,
     button: IDWriteTextFormat,
+    summary_label: IDWriteTextFormat,
+    summary_value: IDWriteTextFormat,
     toast: IDWriteTextFormat,
 }
 
@@ -30,10 +107,10 @@ impl Foreground {
     pub fn new() -> Result<Self> {
         let factory = unsafe { DWriteCreateFactory::<IDWriteFactory>(DWRITE_FACTORY_TYPE_SHARED)? };
         let sans = w!("Segoe UI");
-        let mono = w!("Consolas");
+        let cjk = w!("Microsoft YaHei UI");
         let normal = DWRITE_FONT_WEIGHT_NORMAL;
         let bold = DWRITE_FONT_WEIGHT_SEMI_BOLD;
-        let create = |family: PCWSTR, size, weight, center| unsafe {
+        let create = |family: PCWSTR, size, weight, alignment| unsafe {
             let format = factory.CreateTextFormat(
                 family,
                 None::<&IDWriteFontCollection>,
@@ -45,25 +122,60 @@ impl Foreground {
             )?;
             format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
             format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
-            if center {
-                format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
-            }
+            format.SetTextAlignment(alignment)?;
             Ok::<_, windows::core::Error>(format)
         };
+        let figures = unsafe { factory.CreateTypography()? };
+        unsafe {
+            figures.AddFontFeature(DWRITE_FONT_FEATURE {
+                nameTag: DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES,
+                parameter: 1,
+            })?;
+        }
+        let left = DWRITE_TEXT_ALIGNMENT_LEADING;
+        let right = DWRITE_TEXT_ALIGNMENT_TRAILING;
+        let center = DWRITE_TEXT_ALIGNMENT_CENTER;
+        let fonts = Fonts {
+            figures,
+            label: create(sans, 11.5, bold, left)?,
+            brand: create(sans, 17.0, bold, left)?,
+            compact: create(sans, 13.5, bold, left)?,
+            number: create(sans, 14.5, bold, left)?,
+            large: create(sans, 26.0, bold, left)?,
+            small: create(sans, 11.5, normal, left)?,
+            detail_value: create(sans, 11.5, bold, right)?,
+            side_label: create(sans, 10.5, bold, left)?,
+            side_value: create(sans, 12.0, bold, right)?,
+            side_caption: create(sans, 10.5, normal, left)?,
+            button: create(cjk, 11.0, normal, center)?,
+            summary_label: create(sans, 10.0, bold, center)?,
+            summary_value: create(sans, 13.0, bold, center)?,
+            toast: create(cjk, 13.5, normal, center)?,
+        };
+        // Some GPU names are wider than the whole column. Keep the numeric slot
+        // independent and let DirectWrite trim names at a complete glyph.
+        unsafe {
+            let ellipsis = factory.CreateEllipsisTrimmingSign(&fonts.small)?;
+            for format in [&fonts.small, &fonts.side_caption] {
+                format.SetTrimming(
+                    &DWRITE_TRIMMING {
+                        granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                        ..Default::default()
+                    },
+                    &ellipsis,
+                )?;
+            }
+        }
         Ok(Self {
-            label: create(sans, 12.0, normal, false)?,
-            brand: create(sans, 17.0, bold, false)?,
-            compact: create(mono, 13.5, bold, false)?,
-            number: create(mono, 13.0, bold, false)?,
-            large: create(mono, 22.0, bold, false)?,
-            small: create(mono, 10.5, normal, false)?,
-            button: create(sans, 12.0, bold, true)?,
-            toast: create(mono, 13.0, bold, true)?,
+            factory,
+            fonts,
+            layouts: Vec::with_capacity(24),
+            brushes: None,
         })
     }
 
     pub fn draw(
-        &self,
+        &mut self,
         context: &ID2D1DeviceContext,
         offset: Vector2,
         scene: &Scene<'_>,
@@ -82,14 +194,21 @@ impl Foreground {
             context.Clear(Some(&color(0, 0.0)));
         }
         let palette = Palette::for_mode(scene.theme);
+        if self.brushes.as_ref().is_none_or(|b| b.theme != scene.theme) {
+            self.brushes = Some(Brushes::new(context, scene.theme, palette)?);
+        }
         let mut canvas = Canvas {
             context,
-            brush: unsafe { context.CreateSolidColorBrush(&palette.foreground, None)? },
+            brushes: self.brushes.as_ref().unwrap(),
+            scale: scene.scale,
             palette,
             alpha: 1.0,
-            fonts: self,
+            fonts: &self.fonts,
+            factory: &self.factory,
+            layouts: &mut self.layouts,
+            next_layout: 0,
         };
-        canvas.glass(scene.frame, scene.blurred)?;
+        canvas.glass(scene.frame, scene.blurred);
         let rect = scene.frame.shape;
         // Button and text layouts are held at fixed widths while the card springs open.
         if rect.w > 2.0 && rect.h > 7.0 {
@@ -104,9 +223,16 @@ impl Foreground {
         } else {
             return Ok(());
         }
-        let result = canvas.content(scene);
+        canvas.content(scene);
         unsafe { context.PopAxisAlignedClip() };
-        result
+        if let Some(hover) = scene.hover
+            && hover.show_hint
+        {
+            canvas.hint(scene.frame, hover.action);
+        }
+        // Keep one layout per visible field, dropping the card's entries on collapse.
+        canvas.layouts.truncate(canvas.next_layout);
+        Ok(())
     }
 }
 
@@ -115,25 +241,91 @@ pub struct Scene<'a> {
     pub metrics: &'a MetricsSnapshot,
     pub theme: ThemeMode,
     pub scale: f32,
-    pub hover: Option<Action>,
+    pub hover: Option<Highlight>,
     pub blurred: bool,
+}
+
+// All draws on a composition surface share a D2D device. Reuse its brushes until
+// a theme change or device rebuild, moving only their endpoints during a spring.
+struct Brushes {
+    theme: ThemeMode,
+    solid: ID2D1SolidColorBrush,
+    sheen: ID2D1LinearGradientBrush,
+    rim: ID2D1LinearGradientBrush,
+}
+
+impl Brushes {
+    fn new(target: &ID2D1RenderTarget, theme: ThemeMode, palette: Palette) -> Result<Self> {
+        let gradient = |stops: &[D2D1_GRADIENT_STOP]| unsafe {
+            let collection = target.CreateGradientStopCollection(
+                stops,
+                D2D1_GAMMA_2_2,
+                D2D1_EXTEND_MODE_CLAMP,
+            )?;
+            target.CreateLinearGradientBrush(
+                &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES::default(),
+                None,
+                &collection,
+            )
+        };
+        let stop = |position, color| D2D1_GRADIENT_STOP { position, color };
+        let clear = |ink| D2D1_COLOR_F { a: 0.0, ..ink };
+        let [key, light, shade, reflection] = palette.rim;
+        let [gloss, bounce] = palette.sheen;
+        Ok(Self {
+            theme,
+            solid: unsafe { target.CreateSolidColorBrush(&palette.foreground, None)? },
+            sheen: gradient(&[
+                stop(0.0, gloss),
+                stop(
+                    0.035,
+                    D2D1_COLOR_F {
+                        a: gloss.a * 0.35,
+                        ..gloss
+                    },
+                ),
+                stop(0.16, clear(gloss)),
+                stop(0.88, clear(bounce)),
+                stop(
+                    0.98,
+                    D2D1_COLOR_F {
+                        a: bounce.a * 0.4,
+                        ..bounce
+                    },
+                ),
+                stop(1.0, bounce),
+            ])?,
+            rim: gradient(&[
+                stop(0.035, key),
+                stop(0.18, light),
+                stop(0.49, shade),
+                stop(0.69, shade),
+                stop(0.87, light),
+                stop(0.97, reflection),
+            ])?,
+        })
+    }
 }
 
 struct Canvas<'a> {
     context: &'a ID2D1DeviceContext,
-    brush: ID2D1SolidColorBrush,
+    brushes: &'a Brushes,
+    scale: f32,
     palette: Palette,
     alpha: f32,
-    fonts: &'a Foreground,
+    fonts: &'a Fonts,
+    factory: &'a IDWriteFactory,
+    layouts: &'a mut Vec<Option<TextLayout>>,
+    next_layout: usize,
 }
 
 impl Canvas<'_> {
     fn ink(&self, ink: D2D1_COLOR_F) -> &ID2D1SolidColorBrush {
         unsafe {
-            self.brush.SetColor(&ink);
-            self.brush.SetOpacity(self.alpha);
+            self.brushes.solid.SetColor(&ink);
+            self.brushes.solid.SetOpacity(self.alpha);
         }
-        &self.brush
+        &self.brushes.solid
     }
 
     fn fill(&self, rect: Rect, ink: D2D1_COLOR_F) {
@@ -158,53 +350,96 @@ impl Canvas<'_> {
         }
     }
 
-    fn vertical_gradient(
-        &self,
-        rect: Rect,
-        stops: &[(f32, D2D1_COLOR_F)],
-    ) -> Result<ID2D1LinearGradientBrush> {
-        let target: &ID2D1RenderTarget = self.context;
-        let stops: Vec<_> = stops
-            .iter()
-            .map(|&(position, color)| D2D1_GRADIENT_STOP { position, color })
-            .collect();
-        let gradient = unsafe {
-            let collection = target.CreateGradientStopCollection(
-                &stops,
-                D2D1_GAMMA_2_2,
-                D2D1_EXTEND_MODE_CLAMP,
-            )?;
-            target.CreateLinearGradientBrush(
-                &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                    startPoint: Vector2 {
-                        X: rect.x,
-                        Y: rect.y,
-                    },
-                    endPoint: Vector2 {
-                        X: rect.x,
-                        Y: rect.y + rect.h,
-                    },
-                },
-                None,
-                &collection,
-            )?
-        };
-        unsafe { gradient.SetOpacity(self.alpha) };
-        Ok(gradient)
+    fn gradient(&self, rect: Rect, brush: &ID2D1LinearGradientBrush, height: f32) {
+        unsafe {
+            brush.SetStartPoint(Vector2 {
+                X: rect.x,
+                Y: rect.y,
+            });
+            brush.SetEndPoint(Vector2 {
+                X: rect.x,
+                Y: rect.y + height,
+            });
+            brush.SetOpacity(self.alpha);
+            self.context.FillRoundedRectangle(&rounded(rect), brush);
+        }
     }
 
-    fn gradient(&self, rect: Rect, stops: &[(f32, D2D1_COLOR_F)]) -> Result<()> {
-        let gradient = self.vertical_gradient(rect, stops)?;
-        unsafe { self.context.FillRoundedRectangle(&rounded(rect), &gradient) };
-        Ok(())
-    }
-
-    fn text(&self, text: &str, format: &IDWriteTextFormat, rect: Rect, ink: D2D1_COLOR_F) {
-        let mut utf16 = [0u16; 256];
+    fn text(&mut self, text: &str, format: &IDWriteTextFormat, rect: Rect, ink: D2D1_COLOR_F) {
+        let mut utf16 = [0u16; 64];
         let mut length = 0;
         for character in text.encode_utf16().take(utf16.len()) {
             utf16[length] = character;
             length += 1;
+        }
+        let index = self.next_layout;
+        self.next_layout += 1;
+        if index == self.layouts.len() {
+            self.layouts.push(None);
+        }
+        let slot = &mut self.layouts[index];
+        if !slot.as_ref().is_some_and(|line| {
+            line.text == utf16
+                && line.format == *format
+                && line.width == rect.w
+                && line.height == rect.h
+        }) {
+            *slot = unsafe {
+                self.factory
+                    .CreateTextLayout(&utf16[..length], format, rect.w, rect.h)
+            }
+            .ok()
+            .map(|layout| {
+                if text.starts_with(|ch: char| ch.is_ascii_digit()) {
+                    // One layout gives the figures and their smaller unit one baseline.
+                    let all = DWRITE_TEXT_RANGE {
+                        startPosition: 0,
+                        length: length as u32,
+                    };
+                    let _ = unsafe { layout.SetTypography(&self.fonts.figures, all) };
+                    let unit = if format == &self.fonts.large {
+                        16.0
+                    } else if format == &self.fonts.side_value
+                        || format == &self.fonts.summary_value
+                    {
+                        10.0
+                    } else if format == &self.fonts.number || format == &self.fonts.compact {
+                        11.5
+                    } else {
+                        0.0
+                    };
+                    if unit > 0.0
+                        && let Some(index) = text.find(|ch: char| !ch.is_ascii_digit() && ch != '.')
+                    {
+                        let range = DWRITE_TEXT_RANGE {
+                            startPosition: index as u32,
+                            length: (length - index) as u32,
+                        };
+                        let _ = unsafe { layout.SetFontSize(unit, range) };
+                    }
+                }
+                TextLayout {
+                    text: utf16,
+                    format: format.clone(),
+                    width: rect.w,
+                    height: rect.h,
+                    layout,
+                }
+            });
+        }
+        if let Some(line) = &self.layouts[index] {
+            unsafe {
+                self.context.DrawTextLayout(
+                    Vector2 {
+                        X: rect.x,
+                        Y: rect.y,
+                    },
+                    &line.layout,
+                    self.ink(ink),
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                )
+            };
+            return;
         }
         unsafe {
             self.context.DrawText(
@@ -218,385 +453,543 @@ impl Canvas<'_> {
         };
     }
 
-    fn shadow(&self, rect: Rect) {
-        // Thin, low-opacity layers approximate the falloff without another D2D surface.
+    fn shadow(&self, rect: Rect, side: bool) {
+        // The docked panel has only 6 DIP of clearance above and below it.
+        let offset = if side { 0.5 } else { SHADOW_OFFSET };
+        let spread = if side { 5.0 } else { SHADOW_SPREAD };
         let shifted = Rect {
-            y: rect.y + 3.0,
+            y: rect.y + offset,
             ..rect
         };
-        for (spread, weight) in [
-            (9.0, 0.015),
-            (8.0, 0.025),
-            (7.0, 0.04),
-            (6.0, 0.06),
-            (5.0, 0.08),
-            (4.0, 0.11),
-            (3.0, 0.14),
-            (2.0, 0.16),
-            (1.0, 0.16),
-            (0.0, 0.15),
-        ] {
-            let mut ink = self.palette.shadow_color;
+        for (i, weight) in [0.23, 0.19, 0.16, 0.135, 0.105, 0.08, 0.055, 0.03, 0.015]
+            .into_iter()
+            .enumerate()
+        {
+            let distance = spread * (i + 1) as f32 / 9.0;
+            let mut ink = self.palette.shadow;
             ink.a *= weight;
-            self.fill(outset(shifted, spread), ink);
+            let width = distance + offset + 1.0;
+            self.stroke(outset(shifted, distance - width / 2.0), ink, width);
         }
-        // Replace the interior with transparent pixels before drawing the glass tint.
+    }
+
+    fn glass(&self, frame: Frame, blurred: bool) {
+        let rect = frame.shape;
+        let side = frame.dock != DockMode::Top;
+        self.shadow(rect, side);
+        let tint = if !blurred {
+            self.palette.opaque
+        } else if side {
+            self.palette.expanded
+        } else {
+            mix_color(self.palette.compact, self.palette.expanded, frame.details)
+        };
+        let tint = if matches!(frame.feedback, Some(Feedback::Finished { report, .. })
+            if report.completed == CLEANUP_OPERATIONS && report.last_error == 0)
+        {
+            mix_color(
+                tint,
+                D2D1_COLOR_F {
+                    a: tint.a,
+                    ..self.palette.down
+                },
+                0.085 * frame.toast,
+            )
+        } else {
+            tint
+        };
+        // Overwrite the inner part of the shadow in the same pass as the tint.
         unsafe {
             let previous = self.context.GetPrimitiveBlend();
             self.context.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_COPY);
-            self.fill(rect, color(0x000000, 0.0));
+            self.fill(rect, tint);
             self.context.SetPrimitiveBlend(previous);
         }
-    }
+        self.gradient(rect, &self.brushes.sheen, rect.h);
 
-    fn glass(&self, frame: Frame, blurred: bool) -> Result<()> {
-        let rect = frame.shape;
-        self.shadow(rect);
-        let [top, bottom] = if !blurred {
-            self.palette.fallback_tint
-        } else if frame.dock == DockMode::Top {
-            let [compact_top, compact_bottom] = self.palette.compact_tint;
-            let [expanded_top, expanded_bottom] = self.palette.expanded_tint;
-            [
-                mix_color(compact_top, expanded_top, frame.details),
-                mix_color(compact_bottom, expanded_bottom, frame.details),
-            ]
-        } else {
-            self.palette.expanded_tint
-        };
-        self.gradient(rect, &[(0.0, top), (1.0, bottom)])?;
-        let specular = self.palette.specular_top;
-        let clear = D2D1_COLOR_F { a: 0.0, ..specular };
-        self.gradient(rect, &[(0.0, specular), (0.18, clear), (1.0, clear)])?;
-
-        let inner = outset(rect, -0.75);
-        let [top, middle, bottom] = self.palette.inner_bevel;
-        let bevel = self.vertical_gradient(inner, &[(0.0, top), (0.55, middle), (1.0, bottom)])?;
+        // Project the key light across the rounded outline. Its long-axis share
+        // stays fixed as the capsule expands. The far corner picks up a reflection.
+        let rim = &self.brushes.rim;
+        let slope = (0.42 * rect.h + 0.4 * rect.radius) / rect.w;
+        let length = (rect.h + slope * rect.w) / (1.0 + slope * slope);
+        let width = (1.4 / self.scale).clamp(0.72, 1.0);
         unsafe {
+            rim.SetStartPoint(Vector2 {
+                X: rect.x,
+                Y: rect.y,
+            });
+            rim.SetEndPoint(Vector2 {
+                X: rect.x + length * slope,
+                Y: rect.y + length,
+            });
             self.context.DrawRoundedRectangle(
-                &rounded(inner),
-                &bevel,
-                1.0,
+                &rounded(outset(rect, -width / 2.0)),
+                rim,
+                width,
                 None::<&ID2D1StrokeStyle>,
             );
         }
-        self.stroke(outset(rect, 0.25), self.palette.outer_border, 0.85);
-        if frame.toast > 0.0
-            && matches!(frame.feedback, Some(Feedback::Finished { report, .. }) if report.completed == CLEANUP_OPERATIONS && report.last_error == 0)
-        {
-            let mut glow = self.palette.down;
-            glow.a = 0.32 * frame.toast;
-            self.stroke(rect, glow, 1.6);
-        }
-        Ok(())
     }
 
-    fn content(&mut self, scene: &Scene<'_>) -> Result<()> {
+    fn content(&mut self, scene: &Scene<'_>) {
         let frame = scene.frame;
+        let rect = frame.shape;
         let sample = scene.metrics;
-        let details_alpha;
         if frame.dock == DockMode::Top {
             let (compact, expanded, toast) = top_content_opacity(frame.details, frame.toast);
-            details_alpha = expanded;
-            self.alpha = compact;
-            if self.alpha > 0.02 && frame.shape.w >= 390.0 {
-                self.compact(frame.shape, sample);
-            }
-            self.alpha = details_alpha;
+            self.alpha = compact * reveal(rect.w, 372.0, 393.0);
             if self.alpha > 0.02 {
-                self.expanded(frame, sample);
+                self.compact(rect, sample);
             }
-            self.alpha = toast;
-            if self.alpha > 0.02 {
-                if let Some(feedback) = frame.feedback {
-                    self.feedback(frame.shape, feedback);
-                }
+            self.alpha = expanded;
+            if expanded > 0.02 {
+                self.expanded(rect, sample);
+            }
+            if toast > 0.02
+                && let Some(feedback) = frame.feedback
+            {
+                self.alpha = toast;
+                self.feedback(rect, feedback);
             }
         } else {
-            details_alpha = frame.details;
-            self.alpha = 1.0 - details_alpha;
+            self.alpha = 1.0 - reveal(rect.h, 35.0, 67.0);
             if self.alpha > 0.02 {
-                let x = if frame.dock == DockMode::Left {
-                    1.8
-                } else {
-                    SIDE_WIDTH - 4.8
-                };
-                let glow = Rect::new(
-                    x,
-                    frame.shape.y + 15.0,
-                    3.0,
-                    (frame.shape.h - 30.0).min(49.0),
-                    1.5,
-                );
-                self.gradient(
-                    glow,
-                    &[
-                        (0.0, color(0x87CAFF, 0.0)),
-                        (0.48, color(0x87CAFF, 0.92)),
-                        (1.0, color(0xB391FF, 0.0)),
-                    ],
-                )?;
+                let center = rect.x + rect.w / 2.0;
+                for (i, height) in [9.0, 17.0, 12.0].into_iter().enumerate() {
+                    let x = center + (i as f32 - 1.0) * 5.5;
+                    let y = rect.y + (rect.h - height) / 2.0;
+                    self.fill(
+                        Rect::new(x - 1.75, y, 3.5, height, 1.75),
+                        self.palette.metric[i],
+                    );
+                }
             }
-            self.alpha = details_alpha;
+            self.alpha = frame.summary_opacity();
+            if self.alpha > 0.02 {
+                self.summary(frame, sample);
+            }
+            self.alpha = reveal(frame.details, 0.78, 1.0);
             if self.alpha > 0.02 {
                 self.side(frame, sample);
             }
         }
-        self.alpha = details_alpha;
-        for (rect, action) in frame.buttons().into_iter().flatten() {
-            self.button(rect, action, scene.hover == Some(action))?;
+        for (button, action) in frame.buttons().into_iter().flatten() {
+            self.alpha = frame.button_opacity(action);
+            self.button(
+                button,
+                action,
+                frame.dock,
+                scene.hover.filter(|h| h.action == action),
+            );
         }
-        Ok(())
     }
 
-    fn compact(&self, rect: Rect, sample: &MetricsSnapshot) {
-        const UPLOAD_OFFSET: f32 = 311.0;
-        const SPEED_SLOT: f32 = 54.0;
-        let x = rect.x + (rect.w - UPLOAD_OFFSET - SPEED_SLOT) / 2.0;
-        let y = rect.y;
-        let metrics = [
-            ("CPU", sample.cpu_percent),
-            ("MEM", sample.mem_percent),
-            ("GPU", sample.gpu_primary_percent),
-        ];
-        for (index, (label, value)) in metrics.into_iter().enumerate() {
-            let left = x + 80.0 * index as f32;
+    fn summary(&mut self, frame: Frame, sample: &MetricsSnapshot) {
+        let x = frame.side_inner_left();
+        let top = frame.shape.y;
+        for (i, (label, value)) in metrics(sample).into_iter().enumerate() {
+            let y = top + 7.0 + 39.0 * i as f32;
+            self.text(
+                label,
+                &self.fonts.summary_label,
+                Rect::new(x, y, SUMMARY_WIDTH, 13.0, 0.0),
+                self.palette.secondary,
+            );
+            self.text(
+                &label!("{value:.0}%"),
+                &self.fonts.summary_value,
+                Rect::new(x, y + 11.0, SUMMARY_WIDTH, 18.0, 0.0),
+                self.palette.foreground,
+            );
+            self.progress(
+                Rect::new(x + 13.0, y + 30.0, SUMMARY_WIDTH - 26.0, 2.5, 1.25),
+                value,
+                i,
+            );
+        }
+        self.side_network(sample, x + 7.0, top + 126.0, true);
+        self.fill(
+            Rect::new(
+                x + 12.0,
+                top + 171.0,
+                SUMMARY_WIDTH - 24.0,
+                1.0 / self.scale,
+                0.0,
+            ),
+            self.palette.rule,
+        );
+    }
+
+    fn compact(&mut self, rect: Rect, sample: &MetricsSnapshot) {
+        let x = rect.x + (rect.w - super::COMPACT_WIDTH) / 2.0;
+        let y = rect.y + (rect.h - COMPACT_HEIGHT) / 2.0;
+        for (index, (label, value)) in metrics(sample).into_iter().enumerate() {
+            let left = x + 16.0 + 76.0 * index as f32;
             self.fill(
-                Rect::new(left, y + 14.5, 6.0, 6.0, 3.0),
+                Rect::new(left, y + 14.75, 5.5, 5.5, 2.75),
                 self.palette.metric[index],
             );
             self.text(
-                &format!("{label} {:>3.0}%", value),
+                label,
+                &self.fonts.label,
+                Rect::new(left + 9.0, y + 0.6, 30.0, COMPACT_HEIGHT, 0.0),
+                self.palette.secondary,
+            );
+            let number = left + [36.5, 40.5, 37.0][index];
+            self.text(
+                &label!("{value:.0}%"),
                 &self.fonts.compact,
-                Rect::new(left + 11.0, y, 70.0, 35.0, 0.0),
+                Rect::new(number, y, 36.0, COMPACT_HEIGHT, 0.0),
                 self.palette.foreground,
             );
         }
         self.fill(
-            Rect::new(x + 238.0, y + 10.0, 1.0, 15.0, 0.0),
-            self.palette.panel_border,
+            Rect::new(x + 244.0, y + 10.0, 1.0 / self.scale, 15.0, 0.0),
+            self.palette.rule,
         );
-        self.text(
-            &format!("↓{:>6}", speed(sample.net_down_bps, true)),
-            &self.fonts.compact,
-            Rect::new(x + 251.0, y, SPEED_SLOT, 35.0, 0.0),
-            self.palette.down,
-        );
-        self.text(
-            &format!("↑{:>6}", speed(sample.net_up_bps, true)),
-            &self.fonts.compact,
-            Rect::new(x + UPLOAD_OFFSET, y, SPEED_SLOT, 35.0, 0.0),
-            self.palette.up,
-        );
+        self.network(sample, x + 260.0, y + COMPACT_HEIGHT / 2.0, true);
     }
 
-    fn expanded(&self, frame: Frame, sample: &MetricsSnapshot) {
-        let rect = frame.shape;
-        let x = rect.x + 15.0;
+    fn expanded(&mut self, rect: Rect, sample: &MetricsSnapshot) {
+        let x = rect.x + (rect.w - 382.0) / 2.0;
         let y = rect.y;
         self.text(
             "XiLan",
             &self.fonts.brand,
-            Rect::new(x + 2.0, y + 11.0, 96.0, 30.0, 0.0),
+            Rect::new(x, y + 8.0, 96.0, 30.0, 0.0),
             self.palette.foreground,
         );
-        let cards = [
-            ("CPU", sample.cpu_percent),
-            ("MEM", sample.mem_percent),
-            ("GPU", sample.gpu_primary_percent),
-        ];
-        let card_width = (rect.w - 46.0) / 3.0;
-        for (index, (label, value)) in cards.into_iter().enumerate() {
-            let left = x + index as f32 * (card_width + 8.0);
-            let card = Rect::new(left, y + 49.0, card_width, 90.0, 13.0);
-            self.fill(card, self.palette.panel);
-            self.stroke(card, self.palette.panel_border, 0.75);
+        let alpha = self.alpha;
+        for (index, (label, value)) in metrics(sample).into_iter().enumerate() {
+            let left = x + 134.0 * index as f32;
+            self.alpha = alpha;
             self.text(
                 label,
                 &self.fonts.label,
-                Rect::new(left + 10.0, y + 54.0, 85.0, 17.0, 0.0),
+                Rect::new(left, y + 43.0, 60.0, 18.0, 0.0),
                 self.palette.secondary,
             );
+            self.alpha = alpha * reveal(rect.h, 104.0, 130.0);
             self.text(
-                &format!("{value:.0}%"),
+                &label!("{value:.0}%"),
                 &self.fonts.large,
-                Rect::new(left + 10.0, y + 69.0, card_width - 20.0, 29.0, 0.0),
+                Rect::new(left - 0.5, y + 57.0, 94.0, 36.0, 0.0),
                 self.palette.foreground,
             );
-            self.progress(
-                Rect::new(left + 10.0, y + 101.0, card_width - 20.0, 4.0, 2.0),
-                value,
-                index,
+            self.progress(Rect::new(left, y + 96.0, 114.0, 3.5, 1.75), value, index);
+        }
+        self.alpha = alpha * reveal(rect.h, 139.0, 164.0);
+        if self.alpha > 0.02 {
+            self.text(
+                &memory_detail(sample),
+                &self.fonts.small,
+                Rect::new(x + 134.0, y + 104.0, 121.0, 17.0, 0.0),
+                self.palette.secondary,
             );
-            if index == 1 {
+            for (line, gpu) in sample.gpus.iter().take(2).enumerate() {
+                let top = y + 104.0 + line as f32 * 15.0;
                 self.text(
-                    &memory_detail(sample),
+                    &gpu.name,
                     &self.fonts.small,
-                    Rect::new(left + 9.0, y + 110.0, card_width - 13.0, 20.0, 0.0),
+                    Rect::new(x + 268.0, top, 80.0, 17.0, 0.0),
                     self.palette.secondary,
                 );
-            } else if index == 2 {
-                for (line, gpu) in sample.gpus.iter().take(2).enumerate() {
-                    let name = short_name(&gpu.name, 13);
-                    self.text(
-                        &format!("{name:<13} {:>3.0}%", gpu.usage_percent),
-                        &self.fonts.small,
-                        Rect::new(
-                            left + 8.0,
-                            y + 107.0 + line as f32 * 12.0,
-                            card_width - 12.0,
-                            13.0,
-                            0.0,
-                        ),
-                        self.palette.secondary,
-                    );
-                }
+                self.text(
+                    &label!("{:.0}%", gpu.usage_percent),
+                    &self.fonts.detail_value,
+                    Rect::new(x + 348.0, top, 34.0, 17.0, 0.0),
+                    self.palette.secondary,
+                );
             }
         }
-        self.text(
-            &format!("↓ {}", speed(sample.net_down_bps, false)),
-            &self.fonts.number,
-            Rect::new(x + 2.0, y + 150.0, 104.0, 28.0, 0.0),
-            self.palette.down,
-        );
-        self.text(
-            &format!("↑ {}", speed(sample.net_up_bps, false)),
-            &self.fonts.number,
-            Rect::new(x + 112.0, y + 150.0, 104.0, 28.0, 0.0),
-            self.palette.up,
-        );
+        self.alpha = alpha * reveal(rect.h, 180.0, 192.0);
+        if self.alpha > 0.02 {
+            self.fill(
+                Rect::new(x, y + 142.0, 382.0, 1.0 / self.scale, 0.0),
+                self.palette.rule,
+            );
+            self.network(sample, x, y + 165.0, false);
+        }
     }
 
-    fn side(&self, frame: Frame, sample: &MetricsSnapshot) {
-        let x = frame.side_inner_left() + 12.0;
-        let y = frame.shape.y + 8.0;
-        for (index, (label, value, offset)) in [
-            ("CPU", sample.cpu_percent, 0.0),
-            ("MEM", sample.mem_percent, 29.0),
-            ("GPU", sample.gpu_primary_percent, 75.0),
-        ]
-        .into_iter()
-        .enumerate()
-        {
+    fn network(&mut self, sample: &MetricsSnapshot, x: f32, center: f32, compact: bool) {
+        let (step, gap, format) = if compact {
+            (67.0, 15.0, &self.fonts.compact)
+        } else {
+            (191.0, 19.0, &self.fonts.number)
+        };
+        for (left, bps, down) in [
+            (x, sample.net_down_bps, true),
+            (x + step, sample.net_up_bps, false),
+        ] {
+            let ink = if down {
+                self.palette.down
+            } else {
+                self.palette.up
+            };
+            self.arrow(left + 5.0, center, down, ink);
+            self.text(
+                &speed(bps, compact),
+                format,
+                Rect::new(left + gap, center - 12.0, step - gap - 2.0, 24.0, 0.0),
+                self.palette.foreground,
+            );
+        }
+    }
+
+    fn side(&mut self, frame: Frame, sample: &MetricsSnapshot) {
+        let x = frame.side_inner_left() + 14.0;
+        let y = frame.shape.y;
+        for (index, (label, value)) in metrics(sample).into_iter().enumerate() {
+            let top = y + [8.0, 37.0, 80.0][index];
             self.text(
                 label,
-                &self.fonts.label,
-                Rect::new(x, y + offset, 49.0, 17.0, 0.0),
+                &self.fonts.side_label,
+                Rect::new(x, top, 50.0, 17.0, 0.0),
                 self.palette.secondary,
             );
             self.text(
-                &format!("{:>3.0}%", value),
-                &self.fonts.number,
-                Rect::new(x + 117.0, y + offset, 43.0, 17.0, 0.0),
+                &label!("{value:.0}%"),
+                &self.fonts.side_value,
+                Rect::new(x + 98.0, top, 50.0, 17.0, 0.0),
                 self.palette.foreground,
             );
-            self.progress(
-                Rect::new(x, y + offset + 19.0, 150.0, 3.0, 1.5),
-                value,
-                index,
-            );
+            self.progress(Rect::new(x, top + 19.0, 148.0, 2.5, 1.25), value, index);
         }
         self.text(
             &memory_detail(sample),
-            &self.fonts.small,
-            Rect::new(x, y + 52.0, 151.0, 14.0, 0.0),
+            &self.fonts.side_caption,
+            Rect::new(x, y + 60.0, 148.0, 16.0, 0.0),
             self.palette.secondary,
         );
-        let gpus: Vec<_> = sample
-            .gpus
-            .iter()
-            .take(2)
-            .map(|gpu| format!("{} {:.0}%", short_name(&gpu.name, 8), gpu.usage_percent))
-            .collect();
-        self.text(
-            &gpus.join(" · "),
-            &self.fonts.small,
-            Rect::new(x, y + 98.0, 153.0, 14.0, 0.0),
-            self.palette.secondary,
-        );
-        for (dy, label, value, ink) in [
-            (119.0, "下载", sample.net_down_bps, self.palette.down),
-            (144.0, "上传", sample.net_up_bps, self.palette.up),
-        ] {
+        for (index, gpu) in sample.gpus.iter().take(2).enumerate() {
+            let left = x + index as f32 * 81.0;
             self.text(
-                label,
-                &self.fonts.label,
-                Rect::new(x, y + dy, 37.0, 17.0, 0.0),
+                side_name(&gpu.name),
+                &self.fonts.side_caption,
+                Rect::new(left, y + 103.0, 34.0, 16.0, 0.0),
                 self.palette.secondary,
             );
             self.text(
-                &format!("{:>12}", speed(value, false)),
-                &self.fonts.number,
-                Rect::new(x + 58.0, y + dy, 94.0, 17.0, 0.0),
-                ink,
+                &label!("{:.0}%", gpu.usage_percent),
+                &self.fonts.detail_value,
+                Rect::new(left + 35.0, y + 103.0, 32.0, 16.0, 0.0),
+                self.palette.secondary,
             );
         }
+        self.side_network(sample, x, y + 121.0, false);
+        self.fill(
+            Rect::new(x, y + 169.0, 148.0, 1.0 / self.scale, 0.0),
+            self.palette.rule,
+        );
         if let Some(feedback) = frame.feedback {
-            self.feedback(
-                Rect::new(x - 4.0, frame.shape.y + 178.0, 160.0, 28.0, 8.0),
-                feedback,
+            self.alpha *= frame.button_opacity(Action::Clean);
+            self.feedback(Rect::new(x - 5.0, y + 181.0, 158.0, 28.0, 8.0), feedback);
+        }
+    }
+
+    fn side_network(&mut self, sample: &MetricsSnapshot, x: f32, y: f32, compact: bool) {
+        let width = if compact { SUMMARY_WIDTH - 14.0 } else { 148.0 };
+        let start = if compact { 12.0 } else { 47.0 };
+        for (dy, label, value, down) in [
+            (0.0, "下载", sample.net_down_bps, true),
+            (19.0, "上传", sample.net_up_bps, false),
+        ] {
+            let ink = if down {
+                self.palette.down
+            } else {
+                self.palette.up
+            };
+            self.arrow(x + 5.0, y + dy + 9.0, down, ink);
+            if !compact {
+                self.text(
+                    label,
+                    &self.fonts.button,
+                    Rect::new(x + 13.0, y + dy, 30.0, 18.0, 0.0),
+                    self.palette.secondary,
+                );
+            }
+            self.text(
+                &speed(value, compact),
+                &self.fonts.side_value,
+                Rect::new(x + start, y + dy, width - start, 18.0, 0.0),
+                self.palette.foreground,
             );
         }
     }
 
-    fn feedback(&self, rect: Rect, feedback: Feedback) {
+    fn feedback(&mut self, rect: Rect, feedback: Feedback) {
         let (text, ink) = match feedback {
-            Feedback::Running => ("正在清理系统内存…".to_owned(), self.palette.foreground),
+            Feedback::Running => (label!("正在清理系统内存…"), self.palette.foreground),
             Feedback::Finished { report, .. } if report.completed == 0 => {
-                ("内存清理失败".to_owned(), self.palette.metric[1])
+                (label!("内存清理失败"), self.palette.warning)
             }
             Feedback::Finished { report, .. } => {
                 let amount = if report.freed_bytes >= GIB as u64 {
-                    format!("{:.1} GB", report.freed_bytes as f64 / GIB)
+                    label!("{:.1} GB", report.freed_bytes as f64 / GIB)
                 } else {
-                    format!("{:.0} MB", report.freed_bytes as f64 / MIB)
+                    label!("{:.0} MB", report.freed_bytes as f64 / MIB)
                 };
                 if report.completed == CLEANUP_OPERATIONS && report.last_error == 0 {
-                    (format!("✓ 已释放 {amount} 内存"), self.palette.down)
+                    if rect.w < 200.0 {
+                        (label!("✓ 已释放 {amount}"), self.palette.success)
+                    } else {
+                        (label!("✓ 已释放 {amount} 内存"), self.palette.success)
+                    }
                 } else {
-                    (format!("部分完成 · {amount}"), self.palette.metric[1])
+                    (label!("部分完成 · {amount}"), self.palette.warning)
                 }
             }
         };
-        self.text(&text, &self.fonts.toast, rect, ink);
+        // A fixed text box avoids relayout on each frame of the feedback spring.
+        let width = rect.w.min(260.0);
+        let text_box = Rect::new(
+            rect.x + (rect.w - width) / 2.0,
+            rect.y + (rect.h - 26.0) / 2.0,
+            width,
+            26.0,
+            0.0,
+        );
+        self.text(&text, &self.fonts.toast, text_box, ink);
     }
 
-    fn button(&self, rect: Rect, action: Action, hover: bool) -> Result<()> {
-        let label = match action {
-            Action::Clean => {
-                let stops = if hover {
-                    [(0.0, color(0x10B981, 1.0)), (1.0, color(0x047857, 1.0))]
-                } else {
-                    [(0.0, color(0x10B981, 1.0)), (1.0, color(0x059669, 1.0))]
-                };
-                self.gradient(rect, &stops)?;
-                let label = if rect.w > 90.0 {
-                    "✦ 一键清理内存"
-                } else {
-                    "✦ 清理"
-                };
-                self.text(label, &self.fonts.button, rect, color(0xFFFFFF, 1.0));
-                return Ok(());
-            }
-            Action::Dock(DockMode::Top) => "↑ 回顶部",
-            Action::Dock(DockMode::Left) => "贴左",
-            Action::Dock(DockMode::Right) => "贴右",
+    fn line(&self, a: (f32, f32), b: (f32, f32), width: f32, ink: D2D1_COLOR_F) {
+        unsafe {
+            self.context.DrawLine(
+                Vector2 { X: a.0, Y: a.1 },
+                Vector2 { X: b.0, Y: b.1 },
+                self.ink(ink),
+                width,
+                None::<&ID2D1StrokeStyle>,
+            );
+        }
+    }
+
+    fn arrow(&self, x: f32, y: f32, down: bool, ink: D2D1_COLOR_F) {
+        let dir = if down { 1.0 } else { -1.0 };
+        self.line((x, y - 5.0 * dir), (x, y + 4.5 * dir), 1.6, ink);
+        for dx in [-4.0, 4.0] {
+            self.line(
+                (x + dx, y + 0.5 * dir),
+                (x - 0.4 * dx.signum(), y + 4.9 * dir),
+                1.6,
+                ink,
+            );
+        }
+    }
+
+    fn hint(&mut self, frame: Frame, action: Action) {
+        let Some((button, _)) = frame
+            .buttons()
+            .into_iter()
+            .flatten()
+            .find(|(_, item)| *item == action)
+        else {
+            return;
         };
-        self.fill(
-            rect,
-            if hover {
-                self.palette.button_hover
-            } else {
-                self.palette.button_bg
-            },
+        self.alpha = 1.0;
+        let (x, y) = match (frame.dock, action) {
+            (DockMode::Top, _) => (frame.shape.x + frame.shape.w - 209.0, button.y + 5.0),
+            (_, Action::Minimize) => {
+                let left = if frame.dock == DockMode::Left {
+                    SUMMARY_WIDTH + 6.0
+                } else {
+                    SIDE_WIDTH - SUMMARY_WIDTH - 78.0
+                };
+                (left, button.y + 5.0)
+            }
+            _ => (
+                (button.x + button.w / 2.0 - 36.0).clamp(3.0, SIDE_WIDTH - 75.0),
+                button.y - 21.0,
+            ),
+        };
+        let tip = Rect::new(x, y, 72.0, 20.0, 7.0);
+        self.fill(tip, self.palette.opaque);
+        self.stroke(tip, self.palette.rule, 1.0);
+        self.text(
+            action.hint(),
+            &self.fonts.button,
+            tip,
+            self.palette.foreground,
         );
-        self.stroke(rect, self.palette.panel_border, 0.75);
-        self.text(label, &self.fonts.button, rect, self.palette.foreground);
-        Ok(())
+    }
+
+    fn button(&self, rect: Rect, action: Action, dock: DockMode, highlight: Option<Highlight>) {
+        let pressed = highlight.is_some_and(|h| h.pressed);
+        let hover = highlight.is_some();
+        let x = rect.x + rect.w / 2.0;
+        let y = rect.y + rect.h / 2.0 + if pressed { 1.0 } else { 0.0 };
+        let face = if pressed { outset(rect, -1.5) } else { rect };
+        if hover {
+            self.fill(
+                face,
+                if pressed {
+                    self.palette.rule
+                } else {
+                    self.palette.hover
+                },
+            );
+        }
+        let ink = if hover {
+            self.palette.foreground
+        } else {
+            self.palette.secondary
+        };
+        match action {
+            Action::Dock(DockMode::Top) => {
+                self.line((x - 7.0, y - 6.5), (x + 7.0, y - 6.5), 1.5, ink);
+                self.arrow(x, y + 2.0, false, ink);
+            }
+            Action::Dock(edge) => {
+                let dir = if edge == DockMode::Left { -1.0 } else { 1.0 };
+                self.stroke(Rect::new(x - 8.0, y - 6.5, 16.0, 13.0, 2.8), ink, 1.5);
+                self.line((x + dir * 4.5, y - 6.0), (x + dir * 4.5, y + 6.0), 1.5, ink);
+                self.chevron(x - dir * 1.5, y, dir, 2.8, ink);
+            }
+            Action::Collapse => {
+                let dir = if dock == DockMode::Left { -1.0 } else { 1.0 };
+                self.chevron(x, y, dir, 5.5, ink);
+            }
+            Action::Minimize => self.fill(Rect::new(x - 6.0, y - 0.9, 12.0, 1.8, 0.9), ink),
+            Action::Clean => self.eraser(x, y, ink),
+        }
+    }
+
+    fn chevron(&self, x: f32, y: f32, dir: f32, size: f32, ink: D2D1_COLOR_F) {
+        let dx = dir * size / 2.0;
+        for sign in [-1.0, 1.0] {
+            self.line(
+                (x - dx, y + sign * size),
+                (x + dx, y - sign * 0.45),
+                1.5,
+                ink,
+            );
+        }
+    }
+
+    fn eraser(&self, x: f32, y: f32, ink: D2D1_COLOR_F) {
+        // The chamfer is flush with the same baseline as the docking icons.
+        let outline = [
+            (-8.0, 2.5),
+            (0.0, -5.5),
+            (5.0, -0.5),
+            (-2.0, 6.5),
+            (-4.0, 6.5),
+            (-8.0, 2.5),
+        ];
+        for edge in outline.windows(2) {
+            let [(ax, ay), (bx, by)] = [edge[0], edge[1]];
+            self.line((x + ax, y + ay), (x + bx, y + by), 1.5, ink);
+            self.fill(Rect::new(x + ax - 0.75, y + ay - 0.75, 1.5, 1.5, 0.75), ink);
+        }
+        self.line((x - 5.0, y - 0.5), (x, y + 4.5), 1.5, ink);
+        self.line((x - 2.0, y + 6.5), (x + 7.5, y + 6.5), 1.5, ink);
+        self.line((x + 3.5, y - 5.5), (x + 8.5, y - 5.5), 1.4, ink);
+        self.line((x + 6.0, y - 8.0), (x + 6.0, y - 3.0), 1.4, ink);
     }
 
     fn progress(&self, rect: Rect, value: f32, index: usize) {
-        self.fill(rect, self.palette.panel_border);
+        self.fill(rect, self.palette.rule);
         self.fill(
             Rect {
                 w: rect.w * value.clamp(0.0, 100.0) / 100.0,
@@ -607,11 +1000,19 @@ impl Canvas<'_> {
     }
 }
 
+fn metrics(sample: &MetricsSnapshot) -> [(&'static str, f32); 3] {
+    [
+        ("CPU", sample.cpu_percent),
+        ("MEM", sample.mem_percent),
+        ("GPU", sample.gpu_primary_percent),
+    ]
+}
+
 fn top_content_opacity(details: f32, toast: f32) -> (f32, f32, f32) {
     const TOAST_START: f32 = 0.35;
     let compact = ((0.35 - details - toast) / 0.35).clamp(0.0, 1.0);
-    let expanded = ((details - 0.40) / 0.60).clamp(0.0, 1.0)
-        * ((TOAST_START - toast) / TOAST_START).clamp(0.0, 1.0);
+    let expanded =
+        reveal(details, 0.35, 0.76) * ((TOAST_START - toast) / TOAST_START).clamp(0.0, 1.0);
     let toast = ((toast - TOAST_START) / (1.0 - TOAST_START)).clamp(0.0, 1.0);
     (compact, expanded, toast)
 }
@@ -654,50 +1055,82 @@ fn rounded(rect: Rect) -> D2D1_ROUNDED_RECT {
     }
 }
 
-fn short_name(name: &str, width: usize) -> String {
-    let name = if width < 10 {
-        name.strip_prefix("Radeon ").unwrap_or(name)
-    } else {
-        name
-    };
-    name.chars().take(width).collect()
+fn side_name(name: &str) -> &str {
+    ["Radeon ", "RTX ", "GTX ", "Intel(R) "]
+        .into_iter()
+        .find_map(|prefix| name.strip_prefix(prefix))
+        .unwrap_or(name)
 }
 
-fn memory_detail(sample: &MetricsSnapshot) -> String {
-    format!(
+fn memory_detail(sample: &MetricsSnapshot) -> Label {
+    label!(
         "{:.1} / {:.1} GB",
         sample.mem_used_bytes as f64 / GIB,
         sample.mem_total_bytes as f64 / GIB
     )
 }
 
-fn speed(bps: u64, compact: bool) -> String {
+fn speed(bps: u64, compact: bool) -> Label {
     if bps >= MIB as u64 {
-        let rate = bps as f64 / MIB;
-        if compact && rate >= 100.0 {
-            format!("{rate:.0}M")
+        // Keep extreme link rates within the same four-digit slot as 1023 B/s.
+        let mut rate = bps as f64 / MIB;
+        let mut unit = 'M';
+        for next in ['G', 'T', 'P', 'E'] {
+            if rate < 1024.0 {
+                break;
+            }
+            rate /= 1024.0;
+            unit = next;
+        }
+        if compact && rate >= 99.95 {
+            label!("{rate:.0}{unit}")
         } else if compact {
-            format!("{rate:.1}M")
+            label!("{rate:.1}{unit}")
         } else {
-            format!("{rate:.1} MB/s")
+            label!("{rate:.1} {unit}B/s")
         }
     } else if bps >= 1024 {
         let rate = bps as f64 / 1024.0;
         if compact {
-            format!("{rate:.0}K")
+            label!("{rate:.0}K")
         } else {
-            format!("{rate:.0} KB/s")
+            label!("{rate:.0} KB/s")
         }
     } else if compact {
-        format!("{bps}B")
+        label!("{bps}B")
     } else {
-        format!("{bps} B/s")
+        label!("{bps} B/s")
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounded_labels_preserve_units_slots_and_unicode() {
+        assert_eq!(&*label!("↓{:>6}", speed(1536, true)), "↓    2K");
+        assert_eq!(&*label!("↑{:>6}", speed(1_572_864, true)), "↑  1.5M");
+        assert_eq!(&*speed(1023, false), "1023 B/s");
+        assert_eq!(&*speed(1024, false), "1 KB/s");
+        assert_eq!(&*speed(1_048_576, false), "1.0 MB/s");
+        assert_eq!(&*speed(0, true), "0B");
+        assert_eq!(&*speed(1_048_575, true), "1024K");
+        assert_eq!(&*speed(100 * 1_048_576 - 1, true), "100M");
+        assert_eq!(&*speed(1 << 30, true), "1.0G");
+        assert_eq!(&*speed(u64::MAX, true), "16.0E");
+        assert_eq!(&*speed(u64::MAX, false), "16.0 EB/s");
+        for boundary in [10, 20, 30, 40, 50, 60] {
+            let threshold = 1_u64 << boundary;
+            for rate in [threshold - 1, threshold, threshold + 1] {
+                assert!(speed(rate, true).len() <= 6);
+                assert!(speed(rate, false).len() <= 11);
+            }
+        }
+        assert_eq!(side_name("Radeon 610M"), "610M");
+        assert_eq!(side_name("RTX 4060"), "4060");
+        assert_eq!(side_name("Intel(R) 锐炬"), "锐炬");
+    }
 
     #[test]
     fn top_text_layers_do_not_overlap_in_either_direction() {

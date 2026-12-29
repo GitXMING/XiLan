@@ -13,14 +13,15 @@ use windows::UI::Composition::{
 use windows::Win32::Foundation::{E_INVALIDARG, E_POINTER, HMODULE, HWND, POINT, SIZE};
 use windows::Win32::Graphics::Direct2D::{
     CLSID_D2D1GaussianBlur, CLSID_D2D1Saturation, D2D1_FACTORY_TYPE_SINGLE_THREADED,
-    D2D1CreateFactory, ID2D1DeviceContext, ID2D1Factory1,
+    D2D1CreateFactory, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1,
 };
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device,
+    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS,
+    D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device,
 };
 use windows::Win32::Graphics::Dwm::{DWMWA_USE_HOSTBACKDROPBRUSH, DwmSetWindowAttribute};
-use windows::Win32::Graphics::Dxgi::{IDXGIAdapter, IDXGIDevice};
+use windows::Win32::Graphics::Dxgi::{IDXGIAdapter, IDXGIDevice, IDXGIDevice3};
 use windows::Win32::System::Diagnostics::Debug::OutputDebugStringW;
 use windows::Win32::System::WinRT::Composition::{
     ICompositionDrawingSurfaceInterop, ICompositorDesktopInterop, ICompositorInterop,
@@ -35,11 +36,12 @@ use windows::core::{
 };
 use windows_numerics::{Vector2, Vector3};
 
+use crate::config::DockMode;
 use crate::monitor::MetricsSnapshot;
 use crate::state::ThemeMode;
 
 use super::d2d::{Foreground, Scene};
-use super::{Action, Frame, Rect};
+use super::{COMPACT_HEIGHT, COMPACT_WIDTH, Frame, Highlight, Rect};
 
 pub struct Composition {
     hwnd: HWND,
@@ -49,6 +51,10 @@ pub struct Composition {
     transparency_enabled: bool,
     foreground: SpriteVisual,
     surface: ICompositionDrawingSurfaceInterop,
+    device: ID2D1Device,
+    dxgi: IDXGIDevice,
+    window_size: SIZE,
+    surface_size: SIZE,
     painter: Foreground,
     backdrop_bounds: Option<(Rect, f32)>,
     opacity: f32,
@@ -66,20 +72,18 @@ impl Composition {
         let root = compositor.CreateContainerVisual()?;
         let children = root.Children()?;
         let foreground = compositor.CreateSpriteVisual()?;
-        foreground.SetSize(Vector2 {
-            X: width as f32,
-            Y: height as f32,
-        })?;
         let interop: ICompositorInterop = compositor.cast()?;
         let factory =
             unsafe { D2D1CreateFactory::<ID2D1Factory1>(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)? };
         let device = create_d3d_device()?;
         let dxgi: IDXGIDevice = device.cast()?;
-        let graphics = unsafe { interop.CreateGraphicsDevice(&factory.CreateDevice(&dxgi)?)? };
+        let device = unsafe { factory.CreateDevice(&dxgi)? };
+        let graphics = unsafe { interop.CreateGraphicsDevice(&device)? };
+        // Allocate the backing store at the first draw, when the dock and DPI are known.
         let surface = graphics.CreateDrawingSurface(
             Size {
-                Width: width as f32,
-                Height: height as f32,
+                Width: 1.0,
+                Height: 1.0,
             },
             DirectXPixelFormat::B8G8R8A8UIntNormalized,
             DirectXAlphaMode::Premultiplied,
@@ -99,6 +103,13 @@ impl Composition {
             transparency_enabled,
             foreground,
             surface,
+            device,
+            dxgi,
+            window_size: SIZE {
+                cx: width,
+                cy: height,
+            },
+            surface_size: SIZE { cx: 1, cy: 1 },
             painter,
             backdrop_bounds: None,
             opacity: 1.0,
@@ -144,17 +155,37 @@ impl Composition {
         Ok(())
     }
 
-    pub fn resize(&mut self, width: i32, height: i32) -> Result<()> {
-        unsafe {
-            self.surface.Resize(SIZE {
-                cx: width,
-                cy: height,
-            })?
+    pub fn resize(&mut self, width: i32, height: i32) {
+        self.window_size = SIZE {
+            cx: width,
+            cy: height,
         };
+    }
+
+    fn fit_surface(&mut self, frame: Frame, scale: f32) -> Result<bool> {
+        // Keep the HWND fixed. Only switch surface sizes at compact/animation boundaries.
+        let mut size = self.window_size;
+        if frame.dock == DockMode::Top
+            && frame.shape.h == COMPACT_HEIGHT
+            && frame.shape.w == COMPACT_WIDTH
+        {
+            // Match the outermost shadow band and reserve an antialiasing pixel.
+            size.cy = size.cy.min(
+                ((frame.shape.y + frame.shape.h + super::d2d::SHADOW_BOTTOM) * scale).ceil() as i32
+                    + 1,
+            );
+        }
+        if self.surface_size == size {
+            return Ok(false);
+        }
+        let shrunk = size.cy < self.surface_size.cy || size.cx < self.surface_size.cx;
+        unsafe { self.surface.Resize(size)? };
         self.foreground.SetSize(Vector2 {
-            X: width as f32,
-            Y: height as f32,
-        })
+            X: size.cx as f32,
+            Y: size.cy as f32,
+        })?;
+        self.surface_size = size;
+        Ok(shrunk)
     }
 
     pub fn draw(
@@ -163,7 +194,7 @@ impl Composition {
         metrics: &MetricsSnapshot,
         theme: ThemeMode,
         scale: f32,
-        hover: Option<Action>,
+        hover: Option<Highlight>,
     ) -> Result<()> {
         if frame.opacity != self.opacity {
             self.root.SetOpacity(frame.opacity)?;
@@ -191,6 +222,7 @@ impl Composition {
             }
             self.backdrop_bounds = Some((frame.shape, scale));
         }
+        let shrunk = self.fit_surface(frame, scale)?;
         let mut offset = POINT::default();
         let context: ID2D1DeviceContext = unsafe { self.surface.BeginDraw(None, &mut offset)? };
         let result = self.painter.draw(
@@ -210,7 +242,15 @@ impl Composition {
         );
         drop(context);
         let completed = unsafe { self.surface.EndDraw() };
-        result.and(completed)
+        result.and(completed)?;
+        if shrunk {
+            // Release unused glyph textures and transient render targets after EndDraw.
+            unsafe { self.device.ClearResources(0) };
+            if let Ok(device) = self.dxgi.cast::<IDXGIDevice3>() {
+                unsafe { device.Trim() };
+            }
+        }
+        Ok(())
     }
 }
 
@@ -223,14 +263,14 @@ impl Drop for Composition {
 }
 
 fn create_d3d_device() -> Result<ID3D11Device> {
-    let create = |driver| {
+    let create = |driver, flags| {
         let mut device = None;
         unsafe {
             D3D11CreateDevice(
                 None::<&IDXGIAdapter>,
                 driver,
                 HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                flags,
                 None,
                 D3D11_SDK_VERSION,
                 Some(&mut device),
@@ -240,9 +280,14 @@ fn create_d3d_device() -> Result<ID3D11Device> {
         }
         device.ok_or_else(|| Error::from_hresult(E_POINTER))
     };
-    // The foreground is a small 2D surface. WARP keeps vendor driver allocations
-    // out of the process while the backdrop remains hardware-composited by Windows.
-    create(D3D_DRIVER_TYPE_WARP).or_else(|_| create(D3D_DRIVER_TYPE_HARDWARE))
+    // On this small surface WARP's parallel command processing costs more than the draw.
+    // Keep the device thread-safe for Composition and retain the hardware fallback.
+    create(
+        D3D_DRIVER_TYPE_WARP,
+        D3D11_CREATE_DEVICE_BGRA_SUPPORT
+            | D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS,
+    )
+    .or_else(|_| create(D3D_DRIVER_TYPE_HARDWARE, D3D11_CREATE_DEVICE_BGRA_SUPPORT))
 }
 
 fn enable_host_backdrop(hwnd: HWND) -> Result<()> {
@@ -277,7 +322,7 @@ fn create_backdrop(
         CLSID_D2D1GaussianBlur,
         source,
         vec![
-            box_property(&properties, Property::Single(10.0))?,
+            box_property(&properties, Property::Single(7.5))?,
             box_property(&properties, Property::UInt32(1))?,
             box_property(&properties, Property::UInt32(1))?,
         ],
@@ -286,7 +331,7 @@ fn create_backdrop(
     let saturation: IGraphicsEffect = NativeEffect::new(
         CLSID_D2D1Saturation,
         blur.cast()?,
-        vec![box_property(&properties, Property::Single(1.42))?],
+        vec![box_property(&properties, Property::Single(1.12))?],
     )
     .into();
     let brush: CompositionEffectBrush =

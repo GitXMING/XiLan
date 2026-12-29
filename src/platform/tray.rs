@@ -1,4 +1,4 @@
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, Result, w};
@@ -15,19 +15,6 @@ pub enum Command {
     Exit,
 }
 
-struct Icon {
-    handle: HICON,
-    owned: bool,
-}
-
-impl Drop for Icon {
-    fn drop(&mut self) {
-        if self.owned {
-            let _ = unsafe { DestroyIcon(self.handle) };
-        }
-    }
-}
-
 struct Menu(HMENU);
 
 impl Drop for Menu {
@@ -38,42 +25,22 @@ impl Drop for Menu {
 
 pub struct Tray {
     data: NOTIFYICONDATAW,
-    _icon: Icon,
 }
 
 impl Tray {
-    pub fn new(hwnd: HWND, module: HINSTANCE) -> Result<Self> {
-        let icon = unsafe {
-            match LoadImageW(
-                Some(module),
-                PCWSTR(101usize as _),
-                IMAGE_ICON,
-                0,
-                0,
-                LR_DEFAULTSIZE,
-            ) {
-                Ok(image) => Icon {
-                    handle: HICON(image.0),
-                    owned: true,
-                },
-                Err(_) => Icon {
-                    handle: LoadIconW(None, IDI_APPLICATION)?,
-                    owned: false,
-                },
-            }
-        };
+    pub fn new(hwnd: HWND, icon: HICON) -> Self {
         let mut data = NOTIFYICONDATAW {
             cbSize: size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: hwnd,
             uID: 1,
             uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP,
             uCallbackMessage: WM_APP_TRAY,
-            hIcon: icon.handle,
+            hIcon: icon,
             ..Default::default()
         };
         data.szTip[..5].copy_from_slice(&[88, 105, 76, 97, 110]);
         data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
-        Ok(Self { data, _icon: icon })
+        Self { data }
     }
 
     pub fn install(&self) -> Result<()> {
@@ -115,9 +82,9 @@ impl Tray {
             w!("一键清理内存"),
         )?;
         separator()?;
-        item(2, checked(dock == DockMode::Top), w!("停靠顶部居中"))?;
-        item(3, checked(dock == DockMode::Left), w!("吸附左侧隐藏"))?;
-        item(4, checked(dock == DockMode::Right), w!("吸附右侧隐藏"))?;
+        item(2, checked(dock == DockMode::Top), w!("停靠顶部"))?;
+        item(3, checked(dock == DockMode::Left), w!("停靠左侧"))?;
+        item(4, checked(dock == DockMode::Right), w!("停靠右侧"))?;
         separator()?;
         item(5, checked(fullscreen), w!("全屏自动隐藏"))?;
         let boot_flags = autostart.map_or(MF_GRAYED, checked);

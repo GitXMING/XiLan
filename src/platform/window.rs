@@ -10,9 +10,11 @@ use windows::Win32::System::Threading::{
     CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, SetWaitableTimer,
     TIMER_ALL_ACCESS,
 };
-use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::HiDpi::{
+    GetDpiForMonitor, GetDpiForSystem, GetDpiForWindow, GetSystemMetricsForDpi, MDT_EFFECTIVE_DPI,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, ReleaseCapture, SetCapture, VK_LBUTTON, VK_RBUTTON,
+    GetAsyncKeyState, GetCapture, ReleaseCapture, SetCapture, VK_ESCAPE, VK_LBUTTON, VK_RBUTTON,
 };
 use windows::Win32::UI::Shell::NIN_SELECT;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -22,7 +24,7 @@ use crate::cleaner::{Cleaner, CleanupReport, WM_APP_CLEAN_DONE};
 use crate::config::{Config, DockMode};
 use crate::monitor::{MetricsSnapshot, Monitor, WM_APP_METRICS_UPDATED};
 use crate::render::{
-    Action, Frame, Motion, Renderer, SIDE_HEIGHT, SIDE_WIDTH, TAB_HEIGHT, TOP_HEIGHT, TOP_WIDTH,
+    Action, Frame, Highlight, Motion, Renderer, SIDE_HEIGHT, SIDE_WIDTH, TOP_HEIGHT, TOP_WIDTH,
     theme,
 };
 use crate::state::{IslandState, ThemeMode};
@@ -51,7 +53,9 @@ enum Event {
     RestoreTray,
     Menu(POINT),
     Press(POINT),
+    Move(POINT),
     Release(POINT),
+    Cancel,
 }
 
 thread_local! {
@@ -85,15 +89,17 @@ unsafe extern "system" fn window_proc(
             Event::Theme
         }
         WM_SETTINGCHANGE if wparam.0 == SPI_SETWORKAREA.0 as usize => Event::Layout,
-        WM_LBUTTONDOWN | WM_LBUTTONUP => {
+        WM_CAPTURECHANGED | WM_CANCELMODE => Event::Cancel,
+        WM_MOUSEMOVE if wparam.0 & 1 == 0 => return LRESULT(0),
+        WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MOUSEMOVE => {
             let mut point = unpack_point(lparam.0 as usize);
             if !unsafe { ClientToScreen(hwnd, &mut point) }.as_bool() {
                 return LRESULT(0);
             }
-            if msg == WM_LBUTTONDOWN {
-                Event::Press(point)
-            } else {
-                Event::Release(point)
+            match msg {
+                WM_LBUTTONDOWN => Event::Press(point),
+                WM_LBUTTONUP => Event::Release(point),
+                _ => Event::Move(point),
             }
         }
         WM_APP_TRAY if (lparam.0 & 0xFFFF) as u32 == WM_CONTEXTMENU => {
@@ -116,17 +122,64 @@ fn unpack_point(value: usize) -> POINT {
     }
 }
 
+struct Icon {
+    handle: HICON,
+    owned: bool,
+}
+
+impl Icon {
+    fn load(module: HINSTANCE, metric: SYSTEM_METRICS_INDEX) -> Result<Self> {
+        let size = unsafe { GetSystemMetricsForDpi(metric, GetDpiForSystem()) };
+        let resource = PCWSTR(101usize as _);
+        unsafe {
+            match LoadImageW(
+                Some(module),
+                resource,
+                IMAGE_ICON,
+                size,
+                size,
+                LR_DEFAULTCOLOR,
+            ) {
+                Ok(image) => Ok(Self {
+                    handle: HICON(image.0),
+                    owned: true,
+                }),
+                Err(_) => Ok(Self {
+                    handle: LoadIconW(None, IDI_APPLICATION)?,
+                    owned: false,
+                }),
+            }
+        }
+    }
+}
+
+impl Drop for Icon {
+    fn drop(&mut self) {
+        if self.owned {
+            let _ = unsafe { DestroyIcon(self.handle) };
+        }
+    }
+}
+
 struct WindowClass {
     name: PCWSTR,
     instance: HINSTANCE,
 }
 
 impl WindowClass {
-    fn register(name: PCWSTR, instance: HINSTANCE, background: HBRUSH) -> Result<Self> {
+    fn register(
+        name: PCWSTR,
+        instance: HINSTANCE,
+        background: HBRUSH,
+        large: &Icon,
+        small: &Icon,
+    ) -> Result<Self> {
         let data = WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
             lpfnWndProc: Some(window_proc),
             hInstance: instance,
+            hIcon: large.handle,
+            hIconSm: small.handle,
             hCursor: unsafe { LoadCursorW(None, IDC_ARROW)? },
             hbrBackground: background,
             lpszClassName: name,
@@ -165,7 +218,9 @@ struct Windows {
     input: OwnedWindow,
     island: OwnedWindow,
     _classes: [WindowClass; 2],
-    instance: HINSTANCE,
+    // Both classes and the tray borrow these handles until unregistered.
+    _large_icon: Icon,
+    small_icon: Icon,
     region_key: Option<[i32; 5]>,
     island_visible: bool,
     input_visible: bool,
@@ -174,11 +229,16 @@ struct Windows {
 impl Windows {
     fn new(place: Placement) -> Result<Self> {
         let module = HINSTANCE(unsafe { GetModuleHandleW(PCWSTR::null())? }.0);
-        let island_class = WindowClass::register(WINDOW_CLASS, module, HBRUSH::default())?;
+        let large = Icon::load(module, SM_CXICON)?;
+        let small = Icon::load(module, SM_CXSMICON)?;
+        let island_class =
+            WindowClass::register(WINDOW_CLASS, module, HBRUSH::default(), &large, &small)?;
         let input_class = WindowClass::register(
             INPUT_CLASS,
             module,
             HBRUSH(unsafe { GetStockObject(BLACK_BRUSH) }.0),
+            &large,
+            &small,
         )?;
         let common = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED;
         let create = |styles, class| unsafe {
@@ -217,7 +277,8 @@ impl Windows {
             input,
             island,
             _classes: [input_class, island_class],
-            instance: module,
+            _large_icon: large,
+            small_icon: small,
             region_key: None,
             island_visible: false,
             input_visible: false,
@@ -377,46 +438,37 @@ impl Display {
     }
 
     fn place(self, dock: DockMode, ratio: f32) -> Placement {
-        let pixel = |dip: f32| (dip * self.scale).round() as i32;
-        if dock == DockMode::Top {
-            let width = pixel(TOP_WIDTH);
-            return Placement {
-                x: self.bounds.left + (self.bounds.right - self.bounds.left - width) / 2,
-                y: self.bounds.top,
-                width,
-                height: pixel(TOP_HEIGHT),
-                side_anchor: SIDE_HEIGHT / 2.0,
-                scale: self.scale,
-            };
-        }
-        let width = pixel(SIDE_WIDTH);
-        let height = pixel(SIDE_HEIGHT);
-        let tab_half = pixel(TAB_HEIGHT / 2.0);
-        let range = (self.work.bottom - self.work.top - 2 * tab_half).max(0);
-        let center = self.work.top + tab_half + (range as f32 * ratio).round() as i32;
-        let y = (center - height / 2).clamp(
-            self.work.top,
-            (self.work.bottom - height).max(self.work.top),
-        );
-        let x = if dock == DockMode::Left {
-            self.bounds.left
+        let (area, w, h) = if dock == DockMode::Top {
+            (self.bounds, TOP_WIDTH, TOP_HEIGHT)
         } else {
-            self.bounds.right - width
+            (self.work, SIDE_WIDTH, SIDE_HEIGHT)
+        };
+        let screen_width = (area.right - area.left).max(1);
+        let screen_height = (area.bottom - area.top).max(1);
+        let scale = self
+            .scale
+            .min(screen_width as f32 / w)
+            .min(screen_height as f32 / h);
+        let width = (w * scale).round() as i32;
+        let height = (h * scale).round() as i32;
+        let offset = |range: i32| (range as f32 * ratio.clamp(0.0, 1.0)).round() as i32;
+        let x = match dock {
+            DockMode::Top => area.left + offset(screen_width - width),
+            DockMode::Left => area.left,
+            DockMode::Right => area.right - width,
+        };
+        let y = if dock == DockMode::Top {
+            area.top
+        } else {
+            area.top + offset(screen_height - height)
         };
         Placement {
             x,
             y,
             width,
             height,
-            side_anchor: (center - y) as f32 / self.scale,
-            scale: self.scale,
+            scale,
         }
-    }
-
-    fn ratio(self, center_y: i32) -> f32 {
-        let half = (TAB_HEIGHT * self.scale / 2.0).round() as i32;
-        let height = (self.work.bottom - self.work.top - half * 2).max(1);
-        ((center_y - self.work.top - half) as f32 / height as f32).clamp(0.0, 1.0)
     }
 
     fn near_edge(self, point: POINT) -> Option<DockMode> {
@@ -465,7 +517,7 @@ struct Placement {
     y: i32,
     width: i32,
     height: i32,
-    side_anchor: f32,
+
     scale: f32,
 }
 
@@ -483,9 +535,64 @@ struct Press {
     point: POINT,
     offset: (f32, f32),
     action: Option<Action>,
-    dragging: bool,
-    starting_dock: DockMode,
-    side_offset: i32,
+    moved: bool,
+    threshold: f32,
+}
+
+impl Press {
+    fn track(&mut self, point: POINT) {
+        let distance = (point.x - self.point.x)
+            .abs()
+            .max((point.y - self.point.y).abs());
+        self.moved |= distance as f32 >= self.threshold;
+    }
+
+    fn along_side(self, display: Display, point: POINT) -> bool {
+        ((point.x - self.point.x).abs() as f32) < 48.0 * display.scale
+    }
+
+    fn target(self, display: Display, point: POINT, origin: DockMode) -> (DockMode, f32) {
+        let dock = if let Some(edge) = display.near_edge(point) {
+            edge
+        } else if origin != DockMode::Top
+            && (self.along_side(display, point)
+                || (point.y - display.bounds.top) as f32 >= 64.0 * display.scale)
+        {
+            origin
+        } else {
+            DockMode::Top
+        };
+        // Keep the original grab point in DIPs. When changing edges the new
+        // shape is centered on the cursor along its available travel.
+        let place = display.place(dock, 0.0);
+        let (position, range) = if dock == DockMode::Top {
+            let grab = if origin == dock {
+                self.offset.0
+            } else {
+                TOP_WIDTH / 2.0
+            };
+            (
+                point.x - place.x - (grab * place.scale).round() as i32,
+                display.bounds.right - place.x - place.width,
+            )
+        } else {
+            let grab = if origin != DockMode::Top {
+                self.offset.1
+            } else {
+                SIDE_HEIGHT / 2.0
+            };
+            (
+                point.y - place.y - (grab * place.scale).round() as i32,
+                display.work.bottom - place.y - place.height,
+            )
+        };
+        let ratio = if range > 0 {
+            (position as f32 / range as f32).clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        (dock, ratio)
+    }
 }
 
 struct FrameTimer(Option<Handle>);
@@ -553,7 +660,8 @@ struct App {
     theme: ThemeMode,
     transparency_enabled: bool,
     cursor: Option<POINT>,
-    hover: Option<Action>,
+    hover: Option<Highlight>,
+    hover_since: Instant,
     press: Option<Press>,
     autostart: Option<bool>,
     pending_menu: Option<POINT>,
@@ -572,13 +680,13 @@ struct App {
 impl App {
     fn new(instance: Instance, config: Config) -> Result<Self> {
         let mut display = Display::resolve(&config.monitor_device)?;
-        let place = display.place(config.dock_mode, config.side_y_ratio);
+        let place = display.place(config.dock_mode, config.dock_ratio());
         let windows = Windows::new(place)?;
         let current_dpi = unsafe { GetDpiForWindow(windows.island.0) };
         if current_dpi != 0 {
             display.scale = current_dpi as f32 / 96.0;
         }
-        let place = display.place(config.dock_mode, config.side_y_ratio);
+        let place = display.place(config.dock_mode, config.dock_ratio());
         windows.place(place, true)?;
         let transparency_enabled = theme::transparency_enabled();
         let renderer = Renderer::new(
@@ -587,7 +695,7 @@ impl App {
             place.height,
             transparency_enabled,
         )?;
-        let tray = Tray::new(windows.island.0, windows.instance)?;
+        let tray = Tray::new(windows.island.0, windows.small_icon.handle);
         let monitor = Monitor::start(windows.island.0).map_err(Error::from)?;
         let settings = SettingsWorker::start(windows.island.0).map_err(Error::from)?;
         let now = Instant::now();
@@ -603,7 +711,7 @@ impl App {
             cleaner: Cleaner::default(),
             metrics: MetricsSnapshot::default(),
             state: IslandState::new(config.dock_mode),
-            motion: Motion::new(config.dock_mode, place.side_anchor),
+            motion: Motion::new(config.dock_mode),
             config,
             display,
             place,
@@ -611,6 +719,7 @@ impl App {
             transparency_enabled,
             cursor: None,
             hover: None,
+            hover_since: now,
             press: None,
             autostart: None,
             pending_menu: None,
@@ -629,6 +738,7 @@ impl App {
     fn run(mut self) -> Result<()> {
         let timer = FrameTimer::new();
         let mut message = MSG::default();
+        let mut events = Vec::new();
         while !self.quit {
             while unsafe { PeekMessageW(&mut message, None, 0, 0, PM_REMOVE) }.as_bool() {
                 if message.message == WM_QUIT {
@@ -639,7 +749,9 @@ impl App {
                     DispatchMessageW(&message);
                 }
             }
-            for event in EVENTS.with_borrow_mut(std::mem::take) {
+            // Event handlers can synchronously queue more events. Retain both buffers.
+            EVENTS.with_borrow_mut(|pending| std::mem::swap(pending, &mut events));
+            for event in events.drain(..) {
                 self.event(event)?;
                 if self.quit {
                     return Ok(());
@@ -668,7 +780,7 @@ impl App {
     }
 
     fn frame(&self) -> Frame {
-        self.motion.frame(&self.state, self.place.side_anchor)
+        self.motion.frame(&self.state)
     }
 
     fn action_at(&self, point: POINT) -> Option<Action> {
@@ -688,7 +800,10 @@ impl App {
         let now = Instant::now();
         match event {
             Event::Exit => self.quit = true,
-            Event::Reveal => self.state.reveal(now),
+            Event::Reveal => {
+                self.cancel_press()?;
+                self.state.reveal(now);
+            }
             Event::Metrics => {
                 self.monitor.copy_to(&mut self.metrics);
                 self.dirty = true;
@@ -737,20 +852,22 @@ impl App {
                 }
                 self.dirty = true;
             }
-            Event::Layout | Event::ResetRenderer
-                if !self.press.is_some_and(|press| press.dragging) =>
-            {
-                let display = Display::resolve(&self.config.monitor_device)?;
-                self.display = display;
-                self.set_place(display.place(self.state.dock, self.config.side_y_ratio))?;
+            Event::Layout if self.press.is_some_and(|press| press.moved) => {}
+            Event::Layout | Event::ResetRenderer => {
+                self.cancel_press()?;
+                self.display = Display::resolve(&self.config.monitor_device)?;
+                self.set_place(
+                    self.display
+                        .place(self.state.dock, self.config.dock_ratio()),
+                )?;
                 if matches!(event, Event::ResetRenderer) {
                     self.renderer = None;
                     self.retry_render = now;
                 }
             }
-            Event::Layout | Event::ResetRenderer => {}
             Event::RestoreTray => self.retry_tray = Some(now),
             Event::Menu(point) => {
+                self.cancel_press()?;
                 self.pending_menu = Some(point);
                 if !self.boot_update_pending {
                     self.boot_update_pending = true;
@@ -762,22 +879,27 @@ impl App {
                     let frame = self.frame();
                     let local = self.place.local(point);
                     if !self.state.suppressed && frame.shape.contains(local.0, local.1) {
-                        self.press = Some(Press {
-                            point,
-                            offset: local,
-                            action: self.action_at(point),
-                            dragging: false,
-                            starting_dock: self.state.dock,
-                            side_offset: point.y
-                                - self.place.y
-                                - (self.place.side_anchor * self.place.scale).round() as i32,
-                        });
                         unsafe { SetCapture(self.windows.input.0) };
-                        self.next_pointer = now;
+                        if unsafe { GetCapture() } == self.windows.input.0 {
+                            self.press = Some(Press {
+                                point,
+                                offset: local,
+                                action: self.action_at(point),
+                                moved: false,
+                                threshold: 4.0 * self.place.scale,
+                            });
+                            self.next_pointer = now;
+                        }
                     }
                 }
             }
-            Event::Release(point) => self.release(point)?,
+            Event::Move(point) => {
+                if let Some(press) = &mut self.press {
+                    press.track(point);
+                }
+            }
+            Event::Release(point) => self.release(point, true)?,
+            Event::Cancel => self.cancel_press()?,
         }
         Ok(())
     }
@@ -816,7 +938,19 @@ impl App {
 
     fn action(&mut self, action: Action) -> Result<()> {
         match action {
-            Action::Dock(dock) => self.dock(dock, self.display, self.config.side_y_ratio)?,
+            Action::Dock(dock) => {
+                let ratio = if dock == DockMode::Top {
+                    self.config.top_x_ratio
+                } else {
+                    self.config.side_y_ratio
+                };
+                if self.state.dock == dock {
+                    self.state.dock_at(dock);
+                }
+                self.dock(dock, self.display, ratio)?;
+            }
+            Action::Collapse => self.state.click_side(),
+            Action::Minimize => self.state.minimize(),
             Action::Clean if self.state.feedback.is_none() => {
                 match self.cleaner.start(self.windows.island.0) {
                     Ok(true) => self.state.start_cleanup(),
@@ -856,22 +990,31 @@ impl App {
                     POINTER_PERIOD
                 };
             self.cursor = cursor();
-            if let (Some(press), Some(point)) = (self.press, self.cursor) {
-                if button_is_down() {
-                    self.drag(press, point)?;
-                } else {
-                    self.release(point)?;
+            if self.press.is_some() {
+                if unsafe { GetCapture() } != self.windows.input.0
+                    || unsafe { GetAsyncKeyState(i32::from(VK_ESCAPE.0)) } < 0
+                    || self.cursor.is_none()
+                {
+                    self.cancel_press()?;
+                } else if let Some(point) = self.cursor {
+                    if button_is_down() {
+                        self.drag(point)?;
+                    } else {
+                        // A background, no-activate window can miss the up event
+                        // outside its region. Polling may finish a drag, never a click.
+                        self.release(point, false)?;
+                    }
                 }
             }
         }
-        let previous = (self.state.expanded, self.state.feedback.is_some());
+        let previous = (self.state.view, self.state.feedback.is_some());
         let hovered = self.cursor.is_some_and(|point| {
             let (x, y) = self.place.local(point);
-            self.frame().hover_hit(x, y, !self.state.expanded)
+            self.frame().shape.contains(x, y)
         });
         self.state.update(now, hovered, self.press.is_some());
-        self.dirty |= previous != (self.state.expanded, self.state.feedback.is_some());
-        self.motion.target(&self.state, self.place.side_anchor, now);
+        self.dirty |= previous != (self.state.view, self.state.feedback.is_some());
+        self.motion.target(&self.state, now);
         if self.motion.animating() && self.next_frame.is_none() {
             self.last_step = now;
             self.next_frame = Some(now + self.display.frame_period);
@@ -886,7 +1029,21 @@ impl App {
                 .then(|| now + self.display.frame_period);
             self.dirty = true;
         }
-        let hover = self.cursor.and_then(|point| self.action_at(point));
+        let action = self
+            .cursor
+            .and_then(|point| self.action_at(point))
+            .filter(|action| {
+                self.press
+                    .is_none_or(|press| !press.moved && press.action == Some(*action))
+            });
+        if action != self.hover.map(|hover| hover.action) || self.press.is_some() {
+            self.hover_since = now;
+        }
+        let hover = action.map(|action| Highlight {
+            action,
+            pressed: self.press.is_some(),
+            show_hint: now - self.hover_since >= Duration::from_millis(450),
+        });
         if self.hover != hover {
             self.hover = hover;
             self.dirty = true;
@@ -922,79 +1079,89 @@ impl App {
         Ok(())
     }
 
-    fn drag(&mut self, mut press: Press, point: POINT) -> Result<()> {
-        if press.action.is_some() {
+    fn drag(&mut self, point: POINT) -> Result<()> {
+        let Some(press) = &mut self.press else {
+            return Ok(());
+        };
+        press.track(point);
+        if !press.moved || press.action.is_some() {
             return Ok(());
         }
-        let dx = (point.x - press.point.x).abs();
-        let dy = (point.y - press.point.y).abs();
-        if !press.dragging && (dx.max(dy) as f32) < 4.0 * self.place.scale {
-            return Ok(());
-        }
-        press.dragging = true;
-        self.press = Some(press);
         let display = Display::near(point)?;
-        let mut place = display.place(
-            press.starting_dock,
-            display.ratio(point.y - press.side_offset),
-        );
-        if press.starting_dock == DockMode::Top || dx as f32 >= 48.0 * display.scale {
-            place.x = point.x - (press.offset.0 * display.scale).round() as i32;
-            place.y = point.y - (press.offset.1 * display.scale).round() as i32;
-            if press.starting_dock != DockMode::Top {
-                place.side_anchor = self.place.side_anchor;
-            }
-        } else if !self.state.expanded {
-            self.motion.move_side_anchor(place.side_anchor);
+        let origin = self.state.dock;
+        let mut place = display.place(origin, 0.0);
+        place.x = (point.x - (press.offset.0 * place.scale).round() as i32)
+            .clamp(display.bounds.left, display.bounds.right - place.width);
+        place.y = (point.y - (press.offset.1 * place.scale).round() as i32)
+            .clamp(display.bounds.top, display.bounds.bottom - place.height);
+        if origin == DockMode::Top && ((point.y - display.bounds.top) as f32) < 64.0 * display.scale
+        {
+            place.y = display.bounds.top;
+        } else if origin != DockMode::Top && press.along_side(display, point) {
+            place.x = display.place(origin, 0.0).x;
+            place.y = place
+                .y
+                .clamp(display.work.top, display.work.bottom - place.height);
         }
         self.set_place(place)
     }
 
-    fn release(&mut self, point: POINT) -> Result<()> {
-        let Some(press) = self.press.take() else {
+    fn cancel_press(&mut self) -> Result<()> {
+        if self.press.take().is_some() {
+            if unsafe { GetCapture() } == self.windows.input.0 {
+                let _ = unsafe { ReleaseCapture() };
+            }
+            self.set_place(
+                self.display
+                    .place(self.state.dock, self.config.dock_ratio()),
+            )?;
+            self.dirty = true;
+        }
+        Ok(())
+    }
+
+    fn release(&mut self, point: POINT, allow_click: bool) -> Result<()> {
+        if unsafe { GetCapture() } != self.windows.input.0 {
+            return self.cancel_press();
+        }
+        let Some(mut press) = self.press.take() else {
             return Ok(());
         };
         let _ = unsafe { ReleaseCapture() };
-        if !press.dragging {
-            if let Some(action) = press
-                .action
-                .filter(|action| Some(*action) == self.action_at(point))
-            {
-                self.action(action)?;
+        self.next_pointer = Instant::now();
+        press.track(point);
+        if press.moved {
+            if press.action.is_none() {
+                let display = Display::near(point)?;
+                let (dock, ratio) = press.target(display, point, self.state.dock);
+                self.dock(dock, display, ratio)?;
             }
-            return Ok(());
+        } else if allow_click && press.action == self.action_at(point) {
+            if let Some(action) = press.action {
+                self.action(action)?;
+            } else {
+                let (x, y) = self.place.local(point);
+                if self.frame().shape.contains(x, y) {
+                    self.state.click_side();
+                }
+            }
         }
-        let display = Display::near(point)?;
-        let ratio = display.ratio(
-            point.y
-                - if press.starting_dock == DockMode::Top {
-                    0
-                } else {
-                    press.side_offset
-                },
-        );
-        if let Some(dock) = display.near_edge(point) {
-            self.dock(dock, display, ratio)
-        } else if press.starting_dock == DockMode::Top
-            || ((point.y - display.bounds.top).max(0) as f32) < 64.0 * display.scale
-        {
-            self.dock(DockMode::Top, display, self.config.side_y_ratio)
-        } else {
-            self.dock(press.starting_dock, self.display, self.config.side_y_ratio)
-        }
+        Ok(())
     }
 
     fn dock(&mut self, dock: DockMode, display: Display, ratio: f32) -> Result<()> {
-        let place = display.place(dock, ratio);
-        if self.state.dock != dock || dock != DockMode::Top {
-            self.motion = Motion::new(dock, place.side_anchor);
+        self.set_place(display.place(dock, ratio))?;
+        if self.state.dock != dock {
+            self.motion = Motion::new(dock);
+            self.state.dock_at(dock);
         }
-        self.state.dock_at(dock);
         self.display = display;
-        self.set_place(place)?;
         self.config.dock_mode = dock;
         self.config.monitor_device = display.device_name();
-        self.config.side_y_ratio = ratio;
+        match dock {
+            DockMode::Top => self.config.top_x_ratio = ratio,
+            DockMode::Left | DockMode::Right => self.config.side_y_ratio = ratio,
+        }
         self.settings.save(self.config.clone());
         self.dirty = true;
         Ok(())
@@ -1006,18 +1173,10 @@ impl App {
         if moved || resized {
             self.windows.place(place, resized)?;
         }
-        if resized
-            && self
-                .renderer
-                .as_mut()
-                .is_some_and(|renderer| renderer.resize(place.width, place.height).is_err())
-        {
-            self.renderer = None;
-            self.retry_render = Instant::now();
+        if resized && let Some(renderer) = &mut self.renderer {
+            renderer.resize(place.width, place.height);
         }
-        self.dirty |= resized
-            || place.scale != self.place.scale
-            || place.side_anchor != self.place.side_anchor;
+        self.dirty |= resized || place.scale != self.place.scale;
         self.place = place;
         Ok(())
     }
@@ -1053,6 +1212,24 @@ mod tests {
     };
 
     #[test]
+    fn moving_past_the_threshold_cancels_a_click_even_after_returning() {
+        for action in [None, Some(Action::Clean), Some(Action::Minimize)] {
+            let mut press = Press {
+                point: POINT { x: 82, y: 212 },
+                offset: (0.0, 0.0),
+                action,
+                moved: false,
+                threshold: 6.0,
+            };
+            press.track(POINT { x: 77, y: 214 });
+            assert!(!press.moved);
+            press.track(POINT { x: 82, y: 218 });
+            press.track(press.point);
+            assert!(press.moved);
+        }
+    }
+
+    #[test]
     fn places_top_and_side_on_scaled_displays() {
         for scale in [1.0, 1.25, 1.5, 2.0] {
             let display = Display {
@@ -1079,8 +1256,8 @@ mod tests {
             let right = display.place(DockMode::Right, 1.0);
             assert_eq!(left.x, -2560);
             assert_eq!(right.x + right.width, 0);
-            assert_eq!(left.side_anchor, TAB_HEIGHT / 2.0);
-            assert!((right.side_anchor - (SIDE_HEIGHT - TAB_HEIGHT / 2.0)).abs() <= 1.0 / scale);
+            assert_eq!(left.y, display.work.top);
+            assert_eq!(right.y + right.height, display.work.bottom);
             assert_eq!(
                 display.near_edge(POINT { x: -2559, y: -5 }),
                 Some(DockMode::Left)
@@ -1090,6 +1267,47 @@ mod tests {
                 Some(DockMode::Right)
             );
             assert_eq!(display.near_edge(POINT { x: -1900, y: -5 }), None);
+            let press = Press {
+                point: POINT { x: -2450, y: 128 },
+                offset: (82.0, 92.0),
+                action: None,
+                moved: true,
+                threshold: 4.0 * scale,
+            };
+            for x in [-2430, -1820, -790, -120] {
+                let (dock, ratio) = press.target(display, POINT { x, y: -20 }, DockMode::Top);
+                assert_eq!(dock, DockMode::Top);
+                let moved = display.place(dock, ratio);
+                let expected = (x - (82.0 * scale).round() as i32)
+                    .clamp(display.bounds.left, display.bounds.right - top.width);
+                assert_eq!(moved.x, expected);
+                assert_eq!(moved.y, display.bounds.top);
+            }
+            for (point, target) in [
+                (POINT { x: -2450, y: 980 }, DockMode::Left),
+                (POINT { x: -1, y: 500 }, DockMode::Right),
+                (POINT { x: -800, y: -35 }, DockMode::Top),
+            ] {
+                let (dock, ratio) = press.target(display, point, DockMode::Left);
+                assert_eq!(dock, target);
+                assert!((0.0..=1.0).contains(&ratio));
+            }
+            let small = RECT {
+                left: 10,
+                right: 370,
+                top: 0,
+                bottom: 280,
+            };
+            let narrow = Display {
+                bounds: small,
+                work: small,
+                ..display
+            };
+            for dock in [DockMode::Top, DockMode::Left, DockMode::Right] {
+                let place = narrow.place(dock, 1.0);
+                assert!(place.x >= small.left && place.x + place.width <= small.right);
+                assert!(place.y >= small.top && place.y + place.height <= small.bottom);
+            }
         }
     }
 
@@ -1104,8 +1322,8 @@ mod tests {
         let mut renderer =
             Renderer::new(windows.island.0, place.width, place.height, true).unwrap();
         let state = IslandState::new(DockMode::Top);
-        let motion = Motion::new(DockMode::Top, place.side_anchor);
-        let frame = motion.frame(&state, place.side_anchor);
+        let motion = Motion::new(DockMode::Top);
+        let frame = motion.frame(&state);
         renderer
             .draw(
                 frame,
@@ -1150,6 +1368,46 @@ mod tests {
         assert_eq!(renderer.has_backdrop(), has_backdrop);
         println!("Composition visibility updated without rebuilding the HWND");
         windows.visibility(false, false);
+
+        // Switch between the compact backing store and the full animation canvas
+        // on one live device, including scale changes while compact.
+        for scale in [1.0, 1.25, 1.5, 2.0, 1.0] {
+            let mut display = display;
+            display.scale = scale;
+            for dock in [DockMode::Top, DockMode::Left, DockMode::Right] {
+                let place = display.place(dock, 0.5);
+                renderer.resize(place.width, place.height);
+                let mut motion = Motion::new(dock);
+                let mut state = IslandState::new(dock);
+                use crate::state::View;
+                for view in [
+                    View::Compact,
+                    View::Expanded,
+                    View::Compact,
+                    View::Bubble,
+                    View::Compact,
+                ] {
+                    if dock == DockMode::Top && view == View::Bubble {
+                        continue;
+                    }
+                    state.view = view;
+                    motion.target(&state, Instant::now());
+                    for elapsed in [0.09, 1.0] {
+                        motion.step(elapsed);
+                        renderer
+                            .draw(
+                                motion.frame(&state),
+                                &MetricsSnapshot::default(),
+                                ThemeMode::Dark,
+                                scale,
+                                None,
+                            )
+                            .unwrap();
+                    }
+                }
+                assert_eq!(renderer.has_backdrop(), has_backdrop);
+            }
+        }
     }
 
     #[test]
@@ -1160,8 +1418,8 @@ mod tests {
         let place = Display::resolve("").unwrap().place(DockMode::Top, 0.5);
         let mut windows = Windows::new(place).unwrap();
         let state = IslandState::new(DockMode::Top);
-        let motion = Motion::new(DockMode::Top, place.side_anchor);
-        let frame = motion.frame(&state, place.side_anchor);
+        let motion = Motion::new(DockMode::Top);
+        let frame = motion.frame(&state);
         let mut renderer =
             Renderer::new(windows.island.0, place.width, place.height, true).unwrap();
         let has_backdrop = renderer.has_backdrop();

@@ -15,7 +15,7 @@ const PERIOD: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Debug, Default)]
 pub struct GpuEntry {
-    pub name: String,
+    pub name: Arc<str>,
     pub luid: u64,
     pub usage_percent: f32,
     pub is_discrete: bool,
@@ -114,12 +114,13 @@ impl Monitor {
     }
 
     pub fn copy_to(&self, output: &mut MetricsSnapshot) {
-        output.clone_from(
-            &self
-                .snapshot
-                .read()
-                .unwrap_or_else(|error| error.into_inner()),
-        );
+        let sample = self
+            .snapshot
+            .read()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut gpus = std::mem::take(&mut output.gpus);
+        gpus.clone_from(&sample.gpus);
+        *output = MetricsSnapshot { gpus, ..*sample };
     }
 }
 

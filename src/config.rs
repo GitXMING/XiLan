@@ -19,6 +19,7 @@ pub enum DockMode {
 pub struct Config {
     pub dock_mode: DockMode,
     pub monitor_device: String,
+    pub top_x_ratio: f32,
     pub side_y_ratio: f32,
     pub hide_on_fullscreen: bool,
 }
@@ -28,6 +29,7 @@ impl Default for Config {
         Self {
             dock_mode: DockMode::Top,
             monitor_device: String::new(),
+            top_x_ratio: 0.5,
             side_y_ratio: 0.5,
             hide_on_fullscreen: true,
         }
@@ -35,6 +37,13 @@ impl Default for Config {
 }
 
 impl Config {
+    pub fn dock_ratio(&self) -> f32 {
+        match self.dock_mode {
+            DockMode::Top => self.top_x_ratio,
+            DockMode::Left | DockMode::Right => self.side_y_ratio,
+        }
+    }
+
     fn path() -> io::Result<PathBuf> {
         let exe = std::env::current_exe()?;
         let appdata = std::env::var_os("APPDATA");
@@ -82,11 +91,16 @@ impl Config {
                         config.monitor_device = device.replace("\\\\", "\\");
                     }
                 }
-                "side_y_ratio" => {
-                    if let Ok(ratio) = value.parse::<f32>() {
-                        if ratio.is_finite() {
-                            config.side_y_ratio = ratio.clamp(0.0, 1.0);
-                        }
+                key @ ("top_x_ratio" | "side_y_ratio") => {
+                    if let Ok(ratio) = value.parse::<f32>()
+                        && ratio.is_finite()
+                    {
+                        let position = if key == "top_x_ratio" {
+                            &mut config.top_x_ratio
+                        } else {
+                            &mut config.side_y_ratio
+                        };
+                        *position = ratio.clamp(0.0, 1.0);
                     }
                 }
                 "hide_on_fullscreen" => {
@@ -122,6 +136,7 @@ impl Config {
                 "monitor_device = \"{}\"",
                 self.monitor_device.replace('\\', "\\\\")
             )?;
+            writeln!(file, "top_x_ratio = {}", self.top_x_ratio)?;
             writeln!(file, "side_y_ratio = {}", self.side_y_ratio)?;
             writeln!(file, "hide_on_fullscreen = {}", self.hide_on_fullscreen)?;
             file.sync_all()?;
@@ -193,11 +208,13 @@ mod tests {
 
         let selected = Config::path_for(&fixture.exe(), Some(&fixture.appdata()));
         assert_eq!(selected, portable);
+        config.top_x_ratio = 0.18;
         config.side_y_ratio = 0.80;
         config.hide_on_fullscreen = false;
         config.save_to(&selected).unwrap();
         let loaded = Config::parse(&fs::read_to_string(&selected).unwrap());
         assert_eq!(loaded.dock_mode, DockMode::Left);
+        assert_eq!(loaded.top_x_ratio, 0.18);
         assert_eq!(loaded.side_y_ratio, 0.80);
         assert!(!loaded.hide_on_fullscreen);
         assert_eq!(
@@ -237,6 +254,19 @@ mod tests {
         }
         Config::default().save_to(&portable).unwrap();
         assert!(portable.is_file());
+    }
+
+    #[test]
+    fn old_settings_center_only_the_top_and_invalid_ratios_are_safe() {
+        let old = Config::parse("dock_mode = \"left\"\nside_y_ratio = 0.12");
+        assert_eq!(old.dock_ratio(), 0.12);
+        assert_eq!(old.top_x_ratio, 0.5);
+        for (value, expected) in [("NaN", 0.5), ("inf", 0.5), ("-0.2", 0.0), ("2", 1.0)] {
+            assert_eq!(
+                Config::parse(&format!("top_x_ratio = {value}")).dock_ratio(),
+                expected
+            );
+        }
     }
 
     #[test]

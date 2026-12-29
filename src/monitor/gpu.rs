@@ -1,3 +1,5 @@
+mod perflib;
+
 use std::mem::MaybeUninit;
 
 use windows::Wdk::Graphics::Direct3D::{
@@ -121,10 +123,29 @@ struct Adapter {
     engines: Vec<(Box<[u16]>, f64)>,
 }
 
+fn add_usage(adapters: &mut [Adapter], name: &[u16], value: f64) {
+    let Some((luid, engine)) = engine_key(name) else {
+        return;
+    };
+    let Some(adapter) = adapters.iter_mut().find(|gpu| gpu.entry.luid == luid) else {
+        return;
+    };
+    if let Some((_, sum)) = adapter
+        .engines
+        .iter_mut()
+        .find(|(name, _)| name.as_ref() == engine)
+    {
+        *sum += value;
+    } else {
+        adapter.engines.push((engine.into(), value));
+    }
+}
+
 #[derive(Default)]
 pub struct Gpu {
     factory: Option<IDXGIFactory1>,
     adapters: Vec<Adapter>,
+    counters: Option<perflib::Counters>,
     query: Option<Query>,
     retry_in: u8,
 }
@@ -139,48 +160,16 @@ impl Gpu {
             if let Ok((factory, adapters)) = enumerate() {
                 self.factory = Some(factory);
                 self.adapters = adapters;
+                self.counters = if self.adapters.is_empty() {
+                    None
+                } else {
+                    perflib::Counters::open()
+                };
                 self.retry_in = 0;
                 self.query = None;
             }
         }
-        if !self.adapters.is_empty() {
-            self.open_query_if_due(Query::open);
-        }
-        for adapter in &mut self.adapters {
-            for (_, value) in &mut adapter.engines {
-                *value = 0.0;
-            }
-        }
-        if let Some(query) = &mut self.query {
-            for item in query.sample() {
-                // PDH_CSTATUS_VALID_DATA and PDH_CSTATUS_NEW_DATA are 0 and 1.
-                if item.FmtValue.CStatus > 1 || item.szName.is_null() {
-                    continue;
-                }
-                let value = unsafe { item.FmtValue.Anonymous.doubleValue };
-                if value.is_finite() && value > 0.0 {
-                    let name = unsafe { item.szName.as_wide() };
-                    if let Some((luid, engine)) = engine_key(name) {
-                        if let Some(adapter) = self
-                            .adapters
-                            .iter_mut()
-                            .find(|adapter| adapter.entry.luid == luid)
-                        {
-                            if let Some((_, sum)) = adapter
-                                .engines
-                                .iter_mut()
-                                .find(|(name, _)| name.as_ref() == engine)
-                            {
-                                *sum += value;
-                            } else {
-                                adapter.engines.push((engine.into(), value));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        self.discard_failed_query();
+        self.collect();
         if output.len() != self.adapters.len()
             || output
                 .iter()
@@ -198,6 +187,46 @@ impl Gpu {
                 .fold(0.0, f64::max)
                 .min(100.0) as f32;
         }
+    }
+
+    fn clear_engines(&mut self) {
+        for adapter in &mut self.adapters {
+            for (_, value) in &mut adapter.engines {
+                *value = 0.0;
+            }
+        }
+    }
+
+    fn collect(&mut self) {
+        if self.adapters.is_empty() {
+            return;
+        }
+        self.clear_engines();
+        if let Some(counters) = &mut self.counters {
+            if counters
+                .sample(|name, value| add_usage(&mut self.adapters, name, value))
+                .is_some()
+            {
+                return;
+            }
+            // Discard partial data and let PDH handle older or incompatible providers.
+            self.counters = None;
+            self.clear_engines();
+        }
+        self.open_query_if_due(Query::open);
+        if let Some(query) = &mut self.query {
+            for item in query.sample() {
+                // PDH_CSTATUS_VALID_DATA and PDH_CSTATUS_NEW_DATA are 0 and 1.
+                if item.FmtValue.CStatus > 1 || item.szName.is_null() {
+                    continue;
+                }
+                let value = unsafe { item.FmtValue.Anonymous.doubleValue };
+                if value.is_finite() && value > 0.0 {
+                    add_usage(&mut self.adapters, unsafe { item.szName.as_wide() }, value);
+                }
+            }
+        }
+        self.discard_failed_query();
     }
 
     fn open_query_if_due(&mut self, open: impl FnOnce() -> Option<Query>) {
@@ -266,7 +295,7 @@ fn enumerate() -> Result<(IDXGIFactory1, Vec<Adapter>)> {
             .replace(" Laptop GPU", "");
         adapters.push(Adapter {
             entry: GpuEntry {
-                name: name.trim().to_owned(),
+                name: name.trim().into(),
                 luid: ((desc.AdapterLuid.HighPart as u64) << 32)
                     | u64::from(desc.AdapterLuid.LowPart),
                 usage_percent: 0.0,
