@@ -1,0 +1,3 @@
+# Keep the LLVM-MinGW runtime out of the shipped executable's DLL imports.
+[target.'cfg(all(windows, target_env = "gnu", target_abi = "llvm"))']
+rustflags = ["-C", "target-feature=+crt-static"]
