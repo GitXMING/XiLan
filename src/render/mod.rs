@@ -142,6 +142,7 @@ pub struct Motion {
     slide: Spring,
     details: Spring,
     toast: Spring,
+    toast_feedback: Option<Feedback>,
     opacity: Spring,
 }
 
@@ -160,6 +161,7 @@ impl Motion {
             slide: Spring::new(if top { 0.0 } else { PANEL_WIDTH - TAB_WIDTH }),
             details: Spring::new(0.0),
             toast: Spring::new(0.0),
+            toast_feedback: None,
             opacity: Spring::new(100.0),
         }
     }
@@ -175,6 +177,7 @@ impl Motion {
                 self.details.target = 100.0;
             }
             IslandUiState::CleaningRunning | IslandUiState::CleaningResult { .. } => {
+                self.toast_feedback = state.feedback;
                 let finished = matches!(state.mode(), IslandUiState::CleaningResult { report, started_at }
                     if report.completed != 0 && now >= started_at);
                 self.size(if finished { 300.0 } else { 310.0 }, 46.0, 8.0, 23.0);
@@ -257,7 +260,13 @@ impl Motion {
             details: (self.details.value / 100.0).clamp(0.0, 1.0),
             toast: (self.toast.value / 100.0).clamp(0.0, 1.0),
             opacity: (self.opacity.value / 100.0).clamp(0.0, 1.0),
-            feedback: state.feedback,
+            feedback: state.feedback.or_else(|| {
+                if state.dock == DockMode::Top && self.toast.value > 0.0 {
+                    self.toast_feedback
+                } else {
+                    None
+                }
+            }),
         }
     }
 }
@@ -272,10 +281,14 @@ impl Renderer {
         self.composition.has_backdrop()
     }
 
-    pub fn new(window: HWND, width: i32, height: i32) -> Result<Self> {
+    pub fn new(window: HWND, width: i32, height: i32, transparency_enabled: bool) -> Result<Self> {
         Ok(Self {
-            composition: Composition::new(window, width, height)?,
+            composition: Composition::new(window, width, height, transparency_enabled)?,
         })
+    }
+
+    pub fn set_transparency_enabled(&mut self, enabled: bool) -> Result<()> {
+        self.composition.set_transparency_enabled(enabled)
     }
 
     pub fn draw(
@@ -291,5 +304,45 @@ impl Renderer {
 
     pub fn resize(&mut self, width: i32, height: i32) -> Result<()> {
         self.composition.resize(width, height)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cleaner::CleanupReport;
+    use std::time::Duration;
+
+    #[test]
+    fn retains_cleanup_text_while_the_toast_fades_out() {
+        let anchor = 115.0;
+        let now = Instant::now();
+        let mut state = IslandState::new(DockMode::Top);
+        let mut motion = Motion::new(DockMode::Top, anchor);
+        state.finish_cleanup(
+            CleanupReport {
+                freed_bytes: 640 * 1024 * 1024,
+                ..Default::default()
+            },
+            now,
+        );
+        motion.target(&state, anchor, now);
+        motion.step(2.0);
+        let later = now + Duration::from_secs(2);
+        state.update(later, false, false);
+        assert!(state.feedback.is_none());
+
+        motion.target(&state, anchor, later);
+        motion.step(0.08);
+        let fade = motion.frame(&state, anchor);
+        assert!((0.35..1.0).contains(&fade.toast));
+        assert!(
+            matches!(fade.feedback, Some(Feedback::Finished { report, .. }) if report.freed_bytes == 640 * 1024 * 1024)
+        );
+
+        motion.step(2.0);
+        let compact = motion.frame(&state, anchor);
+        assert_eq!(compact.toast, 0.0);
+        assert!(compact.feedback.is_none());
     }
 }

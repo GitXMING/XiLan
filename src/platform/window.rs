@@ -75,6 +75,7 @@ unsafe extern "system" fn window_proc(
         WM_DPICHANGED => Event::Layout,
         WM_DISPLAYCHANGE => Event::ResetRenderer,
         WM_POWERBROADCAST if wparam.0 == PBT_APMRESUMEAUTOMATIC as usize => Event::ResetRenderer,
+        WM_THEMECHANGED => Event::Theme,
         WM_SETTINGCHANGE
             if lparam.0 != 0
                 && unsafe {
@@ -550,6 +551,7 @@ struct App {
     display: Display,
     place: Placement,
     theme: ThemeMode,
+    transparency_enabled: bool,
     cursor: Option<POINT>,
     hover: Option<Action>,
     press: Option<Press>,
@@ -578,7 +580,13 @@ impl App {
         }
         let place = display.place(config.dock_mode, config.side_y_ratio);
         windows.place(place, true)?;
-        let renderer = Renderer::new(windows.island.0, place.width, place.height)?;
+        let transparency_enabled = theme::transparency_enabled();
+        let renderer = Renderer::new(
+            windows.island.0,
+            place.width,
+            place.height,
+            transparency_enabled,
+        )?;
         let tray = Tray::new(windows.island.0, windows.instance)?;
         let monitor = Monitor::start(windows.island.0).map_err(Error::from)?;
         let settings = SettingsWorker::start(windows.island.0).map_err(Error::from)?;
@@ -600,6 +608,7 @@ impl App {
             display,
             place,
             theme: theme::current(),
+            transparency_enabled,
             cursor: None,
             hover: None,
             press: None,
@@ -717,6 +726,15 @@ impl App {
             }
             Event::Theme => {
                 self.theme = theme::current();
+                self.transparency_enabled = theme::transparency_enabled();
+                if self.renderer.as_mut().is_some_and(|renderer| {
+                    renderer
+                        .set_transparency_enabled(self.transparency_enabled)
+                        .is_err()
+                }) {
+                    self.renderer = None;
+                    self.retry_render = now;
+                }
                 self.dirty = true;
             }
             Event::Layout | Event::ResetRenderer
@@ -874,8 +892,13 @@ impl App {
             self.dirty = true;
         }
         if self.renderer.is_none() && now >= self.retry_render {
-            self.renderer =
-                Renderer::new(self.windows.island.0, self.place.width, self.place.height).ok();
+            self.renderer = Renderer::new(
+                self.windows.island.0,
+                self.place.width,
+                self.place.height,
+                self.transparency_enabled,
+            )
+            .ok();
             self.retry_render = now + RETRY_RENDER;
             self.dirty = self.renderer.is_some();
         }
@@ -1078,7 +1101,8 @@ mod tests {
         let display = Display::resolve("").unwrap();
         let place = display.place(DockMode::Top, 0.5);
         let mut windows = Windows::new(place).unwrap();
-        let mut renderer = Renderer::new(windows.island.0, place.width, place.height).unwrap();
+        let mut renderer =
+            Renderer::new(windows.island.0, place.width, place.height, true).unwrap();
         let state = IslandState::new(DockMode::Top);
         let motion = Motion::new(DockMode::Top, place.side_anchor);
         let frame = motion.frame(&state, place.side_anchor);
@@ -1109,7 +1133,10 @@ mod tests {
             assert_ne!(target, windows.island.0);
             assert_ne!(target, windows.input.0);
         }
-        println!("Composition backdrop active: {}", renderer.has_backdrop());
+        let has_backdrop = renderer.has_backdrop();
+        println!("Composition backdrop active: {has_backdrop}");
+        renderer.set_transparency_enabled(false).unwrap();
+        assert!(!renderer.has_backdrop());
         renderer
             .draw(
                 frame,
@@ -1119,6 +1146,9 @@ mod tests {
                 None,
             )
             .unwrap();
+        renderer.set_transparency_enabled(true).unwrap();
+        assert_eq!(renderer.has_backdrop(), has_backdrop);
+        println!("Composition visibility updated without rebuilding the HWND");
         windows.visibility(false, false);
     }
 
@@ -1132,7 +1162,8 @@ mod tests {
         let state = IslandState::new(DockMode::Top);
         let motion = Motion::new(DockMode::Top, place.side_anchor);
         let frame = motion.frame(&state, place.side_anchor);
-        let mut renderer = Renderer::new(windows.island.0, place.width, place.height).unwrap();
+        let mut renderer =
+            Renderer::new(windows.island.0, place.width, place.height, true).unwrap();
         let has_backdrop = renderer.has_backdrop();
         renderer
             .draw(
@@ -1147,9 +1178,10 @@ mod tests {
         unsafe { DwmFlush().unwrap() };
         for attempt in 1..=8 {
             drop(renderer);
-            renderer = Renderer::new(windows.island.0, place.width, place.height).unwrap_or_else(
-                |error| panic!("recreate renderer {attempt} on the same HWND: {error}"),
-            );
+            renderer = Renderer::new(windows.island.0, place.width, place.height, true)
+                .unwrap_or_else(|error| {
+                    panic!("recreate renderer {attempt} on the same HWND: {error}")
+                });
             assert_eq!(renderer.has_backdrop(), has_backdrop);
             renderer
                 .draw(

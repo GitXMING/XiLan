@@ -158,7 +158,11 @@ impl Canvas<'_> {
         }
     }
 
-    fn gradient(&self, rect: Rect, stops: &[(f32, D2D1_COLOR_F)]) -> Result<()> {
+    fn vertical_gradient(
+        &self,
+        rect: Rect,
+        stops: &[(f32, D2D1_COLOR_F)],
+    ) -> Result<ID2D1LinearGradientBrush> {
         let target: &ID2D1RenderTarget = self.context;
         let stops: Vec<_> = stops
             .iter()
@@ -185,10 +189,13 @@ impl Canvas<'_> {
                 &collection,
             )?
         };
-        unsafe {
-            gradient.SetOpacity(self.alpha);
-            target.FillRoundedRectangle(&rounded(rect), &gradient);
-        }
+        unsafe { gradient.SetOpacity(self.alpha) };
+        Ok(gradient)
+    }
+
+    fn gradient(&self, rect: Rect, stops: &[(f32, D2D1_COLOR_F)]) -> Result<()> {
+        let gradient = self.vertical_gradient(rect, stops)?;
+        unsafe { self.context.FillRoundedRectangle(&rounded(rect), &gradient) };
         Ok(())
     }
 
@@ -211,52 +218,69 @@ impl Canvas<'_> {
         };
     }
 
+    fn shadow(&self, rect: Rect) {
+        // Thin, low-opacity layers approximate the falloff without another D2D surface.
+        let shifted = Rect {
+            y: rect.y + 3.0,
+            ..rect
+        };
+        for (spread, weight) in [
+            (9.0, 0.015),
+            (8.0, 0.025),
+            (7.0, 0.04),
+            (6.0, 0.06),
+            (5.0, 0.08),
+            (4.0, 0.11),
+            (3.0, 0.14),
+            (2.0, 0.16),
+            (1.0, 0.16),
+            (0.0, 0.15),
+        ] {
+            let mut ink = self.palette.shadow_color;
+            ink.a *= weight;
+            self.fill(outset(shifted, spread), ink);
+        }
+        // Replace the interior with transparent pixels before drawing the glass tint.
+        unsafe {
+            let previous = self.context.GetPrimitiveBlend();
+            self.context.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_COPY);
+            self.fill(rect, color(0x000000, 0.0));
+            self.context.SetPrimitiveBlend(previous);
+        }
+    }
+
     fn glass(&self, frame: Frame, blurred: bool) -> Result<()> {
         let rect = frame.shape;
-        for margin in [9.0, 6.0, 3.0] {
-            self.stroke(
-                Rect::new(
-                    rect.x - margin / 2.0,
-                    rect.y - margin / 2.0 + 1.5,
-                    rect.w + margin,
-                    rect.h + margin,
-                    rect.radius + margin / 2.0,
-                ),
-                self.palette.shadow,
-                margin,
+        self.shadow(rect);
+        let [top, bottom] = if !blurred {
+            self.palette.fallback_tint
+        } else if frame.dock == DockMode::Top {
+            let [compact_top, compact_bottom] = self.palette.compact_tint;
+            let [expanded_top, expanded_bottom] = self.palette.expanded_tint;
+            [
+                mix_color(compact_top, expanded_top, frame.details),
+                mix_color(compact_bottom, expanded_bottom, frame.details),
+            ]
+        } else {
+            self.palette.expanded_tint
+        };
+        self.gradient(rect, &[(0.0, top), (1.0, bottom)])?;
+        let specular = self.palette.specular_top;
+        let clear = D2D1_COLOR_F { a: 0.0, ..specular };
+        self.gradient(rect, &[(0.0, specular), (0.18, clear), (1.0, clear)])?;
+
+        let inner = outset(rect, -0.75);
+        let [top, middle, bottom] = self.palette.inner_bevel;
+        let bevel = self.vertical_gradient(inner, &[(0.0, top), (0.55, middle), (1.0, bottom)])?;
+        unsafe {
+            self.context.DrawRoundedRectangle(
+                &rounded(inner),
+                &bevel,
+                1.0,
+                None::<&ID2D1StrokeStyle>,
             );
         }
-        let compact = frame.dock == DockMode::Top && rect.h < 70.0;
-        let tint = if compact && self.palette.tint != 0xFFFFFF {
-            0x121622
-        } else {
-            self.palette.tint
-        };
-        let alpha = if blurred {
-            if compact {
-                self.palette.compact_alpha
-            } else {
-                self.palette.tint_alpha
-            }
-        } else {
-            0.91
-        };
-        self.gradient(
-            rect,
-            &[
-                (0.0, color(tint, alpha)),
-                (1.0, color(tint, (alpha + 0.035).min(1.0))),
-            ],
-        )?;
-        self.gradient(
-            rect,
-            &[
-                (0.0, self.palette.highlight),
-                (0.32, color(0xFFFFFF, 0.0)),
-                (1.0, color(0xFFFFFF, 0.0)),
-            ],
-        )?;
-        self.stroke(rect, self.palette.edge, 1.0);
+        self.stroke(outset(rect, 0.25), self.palette.outer_border, 0.85);
         if frame.toast > 0.0
             && matches!(frame.feedback, Some(Feedback::Finished { report, .. }) if report.completed == CLEANUP_OPERATIONS && report.last_error == 0)
         {
@@ -264,40 +288,33 @@ impl Canvas<'_> {
             glow.a = 0.32 * frame.toast;
             self.stroke(rect, glow, 1.6);
         }
-        self.stroke(
-            Rect::new(
-                rect.x + 1.2,
-                rect.y + 1.2,
-                rect.w - 2.4,
-                rect.h - 2.4,
-                rect.radius - 1.2,
-            ),
-            self.palette.hairline,
-            0.7,
-        );
         Ok(())
     }
 
     fn content(&mut self, scene: &Scene<'_>) -> Result<()> {
         let frame = scene.frame;
         let sample = scene.metrics;
+        let details_alpha;
         if frame.dock == DockMode::Top {
-            self.alpha = (1.0 - 2.0 * (frame.details + frame.toast)).clamp(0.0, 1.0);
+            let (compact, expanded, toast) = top_content_opacity(frame.details, frame.toast);
+            details_alpha = expanded;
+            self.alpha = compact;
             if self.alpha > 0.02 && frame.shape.w >= 390.0 {
                 self.compact(frame.shape, sample);
             }
-            self.alpha = frame.details;
+            self.alpha = details_alpha;
             if self.alpha > 0.02 {
                 self.expanded(frame, sample);
             }
-            self.alpha = frame.toast;
+            self.alpha = toast;
             if self.alpha > 0.02 {
                 if let Some(feedback) = frame.feedback {
                     self.feedback(frame.shape, feedback);
                 }
             }
         } else {
-            self.alpha = 1.0 - frame.details;
+            details_alpha = frame.details;
+            self.alpha = 1.0 - details_alpha;
             if self.alpha > 0.02 {
                 let x = if frame.dock == DockMode::Left {
                     1.8
@@ -320,12 +337,12 @@ impl Canvas<'_> {
                     ],
                 )?;
             }
-            self.alpha = frame.details;
+            self.alpha = details_alpha;
             if self.alpha > 0.02 {
                 self.side(frame, sample);
             }
         }
-        self.alpha = frame.details;
+        self.alpha = details_alpha;
         for (rect, action) in frame.buttons().into_iter().flatten() {
             self.button(rect, action, scene.hover == Some(action))?;
         }
@@ -357,7 +374,7 @@ impl Canvas<'_> {
         }
         self.fill(
             Rect::new(x + 238.0, y + 10.0, 1.0, 15.0, 0.0),
-            self.palette.hairline,
+            self.palette.panel_border,
         );
         self.text(
             &format!("↓{:>6}", speed(sample.net_down_bps, true)),
@@ -391,10 +408,9 @@ impl Canvas<'_> {
         let card_width = (rect.w - 46.0) / 3.0;
         for (index, (label, value)) in cards.into_iter().enumerate() {
             let left = x + index as f32 * (card_width + 8.0);
-            self.fill(
-                Rect::new(left, y + 49.0, card_width, 90.0, 13.0),
-                self.palette.panel,
-            );
+            let card = Rect::new(left, y + 49.0, card_width, 90.0, 13.0);
+            self.fill(card, self.palette.panel);
+            self.stroke(card, self.palette.panel_border, 0.75);
             self.text(
                 label,
                 &self.fonts.label,
@@ -569,18 +585,18 @@ impl Canvas<'_> {
         self.fill(
             rect,
             if hover {
-                self.palette.edge
+                self.palette.button_hover
             } else {
-                self.palette.panel
+                self.palette.button_bg
             },
         );
-        self.stroke(rect, self.palette.hairline, 0.75);
+        self.stroke(rect, self.palette.panel_border, 0.75);
         self.text(label, &self.fonts.button, rect, self.palette.foreground);
         Ok(())
     }
 
     fn progress(&self, rect: Rect, value: f32, index: usize) {
-        self.fill(rect, self.palette.hairline);
+        self.fill(rect, self.palette.panel_border);
         self.fill(
             Rect {
                 w: rect.w * value.clamp(0.0, 100.0) / 100.0,
@@ -588,6 +604,35 @@ impl Canvas<'_> {
             },
             self.palette.metric[index],
         );
+    }
+}
+
+fn top_content_opacity(details: f32, toast: f32) -> (f32, f32, f32) {
+    const TOAST_START: f32 = 0.35;
+    let compact = ((0.35 - details - toast) / 0.35).clamp(0.0, 1.0);
+    let expanded = ((details - 0.40) / 0.60).clamp(0.0, 1.0)
+        * ((TOAST_START - toast) / TOAST_START).clamp(0.0, 1.0);
+    let toast = ((toast - TOAST_START) / (1.0 - TOAST_START)).clamp(0.0, 1.0);
+    (compact, expanded, toast)
+}
+
+fn outset(rect: Rect, distance: f32) -> Rect {
+    Rect::new(
+        rect.x - distance,
+        rect.y - distance,
+        rect.w + 2.0 * distance,
+        rect.h + 2.0 * distance,
+        rect.radius + distance,
+    )
+}
+
+fn mix_color(start: D2D1_COLOR_F, end: D2D1_COLOR_F, amount: f32) -> D2D1_COLOR_F {
+    let mix = |from: f32, to: f32| from + (to - from) * amount;
+    D2D1_COLOR_F {
+        r: mix(start.r, end.r),
+        g: mix(start.g, end.g),
+        b: mix(start.b, end.b),
+        a: mix(start.a, end.a),
     }
 }
 
@@ -647,5 +692,30 @@ fn speed(bps: u64, compact: bool) -> String {
         format!("{bps}B")
     } else {
         format!("{bps} B/s")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn top_text_layers_do_not_overlap_in_either_direction() {
+        assert_eq!(top_content_opacity(0.0, 0.0), (1.0, 0.0, 0.0));
+        assert_eq!(top_content_opacity(1.0, 0.0), (0.0, 1.0, 0.0));
+        assert_eq!(top_content_opacity(0.0, 1.0), (0.0, 0.0, 1.0));
+        for details in 0..=100 {
+            for toast in 0..=100 {
+                let (compact, expanded, toast) =
+                    top_content_opacity(details as f32 / 100.0, toast as f32 / 100.0);
+                assert!(
+                    [compact, expanded, toast]
+                        .iter()
+                        .filter(|&&alpha| alpha > 0.0)
+                        .count()
+                        <= 1
+                );
+            }
+        }
     }
 }

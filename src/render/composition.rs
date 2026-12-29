@@ -21,6 +21,7 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::Dwm::{DWMWA_USE_HOSTBACKDROPBRUSH, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Dxgi::{IDXGIAdapter, IDXGIDevice};
+use windows::Win32::System::Diagnostics::Debug::OutputDebugStringW;
 use windows::Win32::System::WinRT::Composition::{
     ICompositionDrawingSurfaceInterop, ICompositorDesktopInterop, ICompositorInterop,
 };
@@ -41,9 +42,11 @@ use super::d2d::{Foreground, Scene};
 use super::{Action, Frame, Rect};
 
 pub struct Composition {
+    hwnd: HWND,
     target: DesktopWindowTarget,
     root: ContainerVisual,
     backdrop: Option<(SpriteVisual, CompositionRoundedRectangleGeometry)>,
+    transparency_enabled: bool,
     foreground: SpriteVisual,
     surface: ICompositionDrawingSurfaceInterop,
     painter: Foreground,
@@ -53,19 +56,15 @@ pub struct Composition {
 }
 
 impl Composition {
-    #[cfg(test)]
     pub fn has_backdrop(&self) -> bool {
-        self.backdrop.is_some()
+        self.transparency_enabled && self.backdrop.is_some()
     }
 
-    pub fn new(hwnd: HWND, width: i32, height: i32) -> Result<Self> {
+    pub fn new(hwnd: HWND, width: i32, height: i32, transparency_enabled: bool) -> Result<Self> {
+        let host_backdrop = enable_host_backdrop(hwnd);
         let compositor = Compositor::new()?;
         let root = compositor.CreateContainerVisual()?;
         let children = root.Children()?;
-        let backdrop = create_backdrop(&compositor, hwnd).ok();
-        if let Some((visual, _)) = &backdrop {
-            children.InsertAtBottom(visual)?;
-        }
         let foreground = compositor.CreateSpriteVisual()?;
         foreground.SetSize(Vector2 {
             X: width as f32,
@@ -91,11 +90,13 @@ impl Composition {
         let surface = surface.cast()?;
         let desktop: ICompositorDesktopInterop = compositor.cast()?;
         let target = unsafe { desktop.CreateDesktopWindowTarget(hwnd, true)? };
-        let composition = Self {
+        let mut composition = Self {
+            hwnd,
             _compositor: compositor,
             target,
             root,
-            backdrop,
+            backdrop: None,
+            transparency_enabled,
             foreground,
             surface,
             painter,
@@ -103,7 +104,44 @@ impl Composition {
             opacity: 1.0,
         };
         composition.target.SetRoot(&composition.root)?;
+        if transparency_enabled {
+            composition.attach_backdrop(host_backdrop);
+        }
         Ok(composition)
+    }
+
+    fn attach_backdrop(&mut self, host_backdrop: Result<()>) {
+        if let Err(error) = host_backdrop {
+            report_backdrop_failure("DwmSetWindowAttribute(DWMWA_USE_HOSTBACKDROPBRUSH)", &error);
+            return;
+        }
+        let backdrop = (|| {
+            let (visual, geometry) = create_backdrop(&self._compositor)?;
+            self.root.Children()?.InsertAtBottom(&visual)?;
+            Ok((visual, geometry))
+        })();
+        match backdrop {
+            Ok(backdrop) => {
+                self.backdrop = Some(backdrop);
+                self.backdrop_bounds = None;
+            }
+            Err(error) => {
+                report_backdrop_failure("creating or attaching HostBackdropBrush", &error)
+            }
+        }
+    }
+
+    pub fn set_transparency_enabled(&mut self, enabled: bool) -> Result<()> {
+        if self.transparency_enabled == enabled {
+            return Ok(());
+        }
+        if let Some((visual, _)) = &self.backdrop {
+            visual.SetIsVisible(enabled)?;
+        } else if enabled {
+            self.attach_backdrop(enable_host_backdrop(self.hwnd));
+        }
+        self.transparency_enabled = enabled;
+        Ok(())
     }
 
     pub fn resize(&mut self, width: i32, height: i32) -> Result<()> {
@@ -167,7 +205,7 @@ impl Composition {
                 theme,
                 scale,
                 hover,
-                blurred: self.backdrop.is_some(),
+                blurred: self.has_backdrop(),
             },
         );
         drop(context);
@@ -207,10 +245,7 @@ fn create_d3d_device() -> Result<ID3D11Device> {
     create(D3D_DRIVER_TYPE_WARP).or_else(|_| create(D3D_DRIVER_TYPE_HARDWARE))
 }
 
-fn create_backdrop(
-    compositor: &Compositor,
-    hwnd: HWND,
-) -> Result<(SpriteVisual, CompositionRoundedRectangleGeometry)> {
+fn enable_host_backdrop(hwnd: HWND) -> Result<()> {
     let enabled = BOOL(1);
     unsafe {
         DwmSetWindowAttribute(
@@ -218,8 +253,21 @@ fn create_backdrop(
             DWMWA_USE_HOSTBACKDROPBRUSH,
             (&enabled as *const BOOL).cast(),
             size_of::<BOOL>() as u32,
-        )?;
+        )
     }
+}
+
+fn report_backdrop_failure(api: &str, error: &Error) {
+    let message = HSTRING::from(format!(
+        "XiLan: {api} failed (HRESULT 0x{:08X}). Using the frosted tint.\n",
+        error.code().0 as u32,
+    ));
+    unsafe { OutputDebugStringW(&message) };
+}
+
+fn create_backdrop(
+    compositor: &Compositor,
+) -> Result<(SpriteVisual, CompositionRoundedRectangleGeometry)> {
     let backdrop = compositor.CreateHostBackdropBrush()?;
     let source: IGraphicsEffectSource =
         CompositionEffectSourceParameter::Create(&HSTRING::from("Backdrop"))?.cast()?;
@@ -229,7 +277,7 @@ fn create_backdrop(
         CLSID_D2D1GaussianBlur,
         source,
         vec![
-            box_property(&properties, Property::Single(16.0))?,
+            box_property(&properties, Property::Single(10.0))?,
             box_property(&properties, Property::UInt32(1))?,
             box_property(&properties, Property::UInt32(1))?,
         ],
@@ -238,7 +286,7 @@ fn create_backdrop(
     let saturation: IGraphicsEffect = NativeEffect::new(
         CLSID_D2D1Saturation,
         blur.cast()?,
-        vec![box_property(&properties, Property::Single(1.12))?],
+        vec![box_property(&properties, Property::Single(1.42))?],
     )
     .into();
     let brush: CompositionEffectBrush =
