@@ -14,8 +14,8 @@ use crate::state::{Feedback, ThemeMode};
 use super::theme::{Palette, color};
 use super::{Action, COMPACT_HEIGHT, Frame, Highlight, Rect, SIDE_WIDTH, SUMMARY_WIDTH, reveal};
 
-const SHADOW_OFFSET: f32 = 1.5;
-const SHADOW_SPREAD: f32 = 9.0;
+const SHADOW_OFFSET: f32 = 2.0;
+const SHADOW_SPREAD: f32 = 11.0;
 pub(super) const SHADOW_BOTTOM: f32 = SHADOW_OFFSET + SHADOW_SPREAD;
 
 const GIB: f64 = 1_073_741_824.0;
@@ -276,29 +276,29 @@ impl Brushes {
             sheen: gradient(&[
                 stop(0.0, gloss),
                 stop(
-                    0.035,
+                    0.045,
                     D2D1_COLOR_F {
-                        a: gloss.a * 0.35,
+                        a: gloss.a * 0.62,
                         ..gloss
                     },
                 ),
-                stop(0.16, clear(gloss)),
-                stop(0.88, clear(bounce)),
+                stop(0.22, clear(gloss)),
+                stop(0.78, clear(bounce)),
                 stop(
-                    0.98,
+                    0.965,
                     D2D1_COLOR_F {
-                        a: bounce.a * 0.4,
+                        a: bounce.a * 0.55,
                         ..bounce
                     },
                 ),
                 stop(1.0, bounce),
             ])?,
             rim: gradient(&[
-                stop(0.035, key),
-                stop(0.18, light),
-                stop(0.49, shade),
-                stop(0.69, shade),
-                stop(0.87, light),
+                stop(0.02, key),
+                stop(0.16, light),
+                stop(0.43, shade),
+                stop(0.64, shade),
+                stop(0.86, light),
                 stop(0.97, reflection),
             ])?,
         })
@@ -453,8 +453,8 @@ impl Canvas<'_> {
 
     fn shadow(&self, rect: Rect, side: bool) {
         // The docked panel has only 6 DIP of clearance above and below it.
-        let offset = if side { 0.5 } else { SHADOW_OFFSET };
-        let spread = if side { 5.0 } else { SHADOW_SPREAD };
+        let offset = if side { 0.75 } else { SHADOW_OFFSET };
+        let spread = if side { 6.0 } else { SHADOW_SPREAD };
         let shifted = Rect {
             y: rect.y + offset,
             ..rect
@@ -496,7 +496,7 @@ impl Canvas<'_> {
         let rim = &self.brushes.rim;
         let slope = (0.42 * rect.h + 0.4 * rect.radius) / rect.w;
         let length = (rect.h + slope * rect.w) / (1.0 + slope * slope);
-        let width = (1.4 / self.scale).clamp(0.72, 1.0);
+        let width = (1.2 / self.scale).clamp(0.68, 0.9);
         unsafe {
             rim.SetStartPoint(Vector2 {
                 X: rect.x,
@@ -510,6 +510,15 @@ impl Canvas<'_> {
                 &rounded(outset(rect, -width / 2.0)),
                 rim,
                 width,
+                None::<&ID2D1StrokeStyle>,
+            );
+            // A second, softer inner edge gives the silhouette visible thickness.
+            // Reuse the sheen so the reflection fades away along the long sides.
+            let inner_width = (0.9 / self.scale).clamp(0.5, 0.7);
+            self.context.DrawRoundedRectangle(
+                &rounded(outset(rect, -1.35)),
+                &self.brushes.sheen,
+                inner_width,
                 None::<&ID2D1StrokeStyle>,
             );
         }

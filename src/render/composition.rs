@@ -322,7 +322,7 @@ fn create_backdrop(
         CLSID_D2D1GaussianBlur,
         source,
         vec![
-            box_property(&properties, Property::Single(7.5))?,
+            box_property(&properties, Property::Single(22.0))?,
             box_property(&properties, Property::UInt32(1))?,
             box_property(&properties, Property::UInt32(1))?,
         ],
@@ -331,7 +331,7 @@ fn create_backdrop(
     let saturation: IGraphicsEffect = NativeEffect::new(
         CLSID_D2D1Saturation,
         blur.cast()?,
-        vec![box_property(&properties, Property::Single(1.12))?],
+        vec![box_property(&properties, Property::Single(1.18))?],
     )
     .into();
     let brush: CompositionEffectBrush =
