@@ -38,7 +38,7 @@ use windows_numerics::{Vector2, Vector3};
 
 use crate::config::DockMode;
 use crate::monitor::MetricsSnapshot;
-use crate::state::ThemeMode;
+use crate::state::{ThemeMode, View};
 
 use super::d2d::{Foreground, Scene};
 use super::{COMPACT_HEIGHT, COMPACT_WIDTH, Frame, Highlight, Rect};
@@ -55,6 +55,7 @@ pub struct Composition {
     dxgi: IDXGIDevice,
     window_size: SIZE,
     surface_size: SIZE,
+    side_view: Option<View>,
     painter: Foreground,
     backdrop_bounds: Option<(Rect, f32)>,
     opacity: f32,
@@ -110,6 +111,7 @@ impl Composition {
                 cy: height,
             },
             surface_size: SIZE { cx: 1, cy: 1 },
+            side_view: None,
             painter,
             backdrop_bounds: None,
             opacity: 1.0,
@@ -243,7 +245,8 @@ impl Composition {
         drop(context);
         let completed = unsafe { self.surface.EndDraw() };
         result.and(completed)?;
-        if shrunk {
+        let collapsed = side_collapsed(&mut self.side_view, frame);
+        if shrunk || collapsed {
             // Release unused glyph textures and transient render targets after EndDraw.
             unsafe { self.device.ClearResources(0) };
             if let Ok(device) = self.dxgi.cast::<IDXGIDevice3>() {
@@ -252,6 +255,22 @@ impl Composition {
         }
         Ok(())
     }
+}
+
+// The side views share one surface. Remember even a partially drawn expansion,
+// but wait for the closing springs to settle before releasing its resources.
+fn side_collapsed(previous: &mut Option<View>, frame: Frame) -> bool {
+    if frame.dock == DockMode::Top {
+        *previous = None;
+        return false;
+    }
+    if !frame.settled && frame.view != View::Expanded {
+        return false;
+    }
+    matches!(
+        (previous.replace(frame.view), frame.view),
+        (Some(View::Expanded), View::Compact | View::Bubble) | (Some(View::Compact), View::Bubble)
+    )
 }
 
 impl Drop for Composition {
@@ -451,5 +470,75 @@ impl IGraphicsEffectD2D1Interop_Impl for NativeEffect_Impl {
 
     fn GetSourceCount(&self) -> Result<u32> {
         Ok(1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::render::Motion;
+    use crate::state::IslandState;
+
+    #[test]
+    fn side_resources_are_released_once_after_the_last_spring_settles() {
+        for dock in [DockMode::Left, DockMode::Right] {
+            let mut state = IslandState::new(dock);
+            let mut motion = Motion::new(dock);
+            let mut previous = None;
+            for (view, release) in [
+                (View::Compact, false),
+                (View::Expanded, false),
+                (View::Compact, true),
+                (View::Bubble, true),
+                (View::Compact, false),
+                (View::Expanded, false),
+                (View::Bubble, true),
+            ] {
+                state.view = view;
+                motion.target(&state);
+                for _ in 0..144 {
+                    if !motion.animating() {
+                        break;
+                    }
+                    assert!(!side_collapsed(&mut previous, motion.frame(&state)));
+                    motion.step(1.0 / 144.0);
+                }
+                let frame = motion.frame(&state);
+                assert!(frame.settled);
+                assert_eq!(side_collapsed(&mut previous, frame), release);
+                assert!(!side_collapsed(&mut previous, frame));
+            }
+        }
+    }
+
+    #[test]
+    fn interrupted_side_transitions_wait_for_a_visible_collapse() {
+        let mut state = IslandState::new(DockMode::Right);
+        let mut motion = Motion::new(state.dock);
+        let mut previous = None;
+        for _ in 0..6 {
+            state.click_side();
+            motion.target(&state);
+            motion.step(0.12);
+            assert!(!side_collapsed(&mut previous, motion.frame(&state)));
+        }
+        state.suppress(true);
+        motion.target(&state);
+        motion.step(0.08);
+        assert!(!side_collapsed(&mut previous, motion.frame(&state)));
+        state.suppress(false);
+        motion.target(&state);
+        motion.step(1.0);
+        assert!(side_collapsed(&mut previous, motion.frame(&state)));
+
+        state.click_side();
+        motion.target(&state);
+        motion.step(1.0);
+        assert!(!side_collapsed(&mut previous, motion.frame(&state)));
+        for dock in [DockMode::Top, DockMode::Left] {
+            state.dock_at(dock);
+            let frame = Motion::new(dock).frame(&state);
+            assert!(!side_collapsed(&mut previous, frame));
+        }
     }
 }

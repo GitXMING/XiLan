@@ -10,7 +10,7 @@
 
 [![Platform](https://img.shields.io/badge/Windows-11%20%7C%2010%2020H2%2B-0078D6?logo=windows)](https://github.com/GitXMING/XiLan/releases/latest)
 [![Rust](https://img.shields.io/badge/Rust-Edition%202024-DEA584?logo=rust)](https://www.rust-lang.org/)
-[![Release](https://img.shields.io/badge/Release-v1.0.1-2EA44F)](https://github.com/GitXMING/XiLan/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v1.0.2-2EA44F)](https://github.com/GitXMING/XiLan/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 
 </div>
@@ -62,11 +62,11 @@ All live figures use tabular/monospace numerals with fixed slot widths to preven
 
 ### 3. Liquid-Glass Visuals & Dynamic Island / Side-Dock UX
 
-- **Real-Time Liquid Glass**: Combines `Windows.UI.Composition` live backdrop blur (`HostBackdropBrush`) with Direct2D specular refraction highlights and soft ambient shadows.
+- **Real-Time Liquid Glass**: Combines `Windows.UI.Composition` live backdrop blur (`HostBackdropBrush`) with Direct2D dual-layer inner refraction highlights and soft ambient shadows for crisp translucency and legible metrics.
 - **System Theme & Transparency Sync**: Automatically follows Windows light/dark theme (`SystemUsesLightTheme`) and transparency preferences (`EnableTransparency`).
 - **Free Horizontal Top Dragging**: Hold any non-button region on the top capsule to drag horizontally anywhere along the screen top and automatically persist its position (`top_x_ratio`).
 - **Three-State Side Docking**: Drag within `< 48 DIP` of the left or right screen edge—or click the left/right dock icon buttons—to snap to the edge. Side dock opens as a **vertical summary** (showing CPU, Memory, GPU, and live download/upload speeds), expands into a **full detail panel** on click, and can be **manually collapsed into a floating bubble** via the bottom minus button (click the bubble to restore).
-- **Zero-Distraction Desktop Integration**: **100% mouse click-through** outside the capsule bounds, **500ms** fullscreen game/video auto-hide, and **on-demand rendering** that halts frame rendering completely when idle.
+- **Zero-Distraction Desktop Integration & Active Cache Reclamation**: **100% mouse click-through** outside the capsule bounds, **500ms** fullscreen game/video auto-hide, **on-demand rendering** that halts frame rendering completely when idle, and active Direct2D / DXGI idle graphics cache reclamation once top-bar, side-dock, or floating-bubble collapse animations settle.
 
 ### 4. System Integration & Configuration
 
@@ -92,12 +92,12 @@ To stay focused, clean, and ultra-lightweight, XiLan intentionally does **not** 
 
 ## Measured Performance
 
-Measured on Windows 11 with the `v1.0.1` release binary:
+Measured on Windows 11 with the `v1.0.2` release binary:
 
 | Metric | Measured Result |
 | --- | --- |
-| **Binary Size** | Single portable `.exe` at **~661 KB** (676,352 bytes), zero external DLL or runtime dependencies; embeds a 10-size (16–256px) icon, Windows **Segment Heap**, `PerMonitorV2` DPI awareness, and `requireAdministrator` manifest |
-| **Resident Memory** | **~7.5 MiB** in compact mode, **~9.5 MiB** in expanded mode, settling back to **~8.5 MiB** after continuous interaction |
+| **Binary Size** | Single portable `.exe` at **~661 KB** (676,864 bytes), zero external DLL or runtime dependencies; embeds a 10-size (16–256px) icon, Windows **Segment Heap**, `PerMonitorV2` DPI awareness, and `requireAdministrator` manifest |
+| **Resident Memory** | **~7.5 MiB** cold compact idle, **~9.4–9.5 MiB** expanded; actively reclaims idle graphics caches after side-dock/bubble collapse, settling to **~8.4–8.5 MiB** in side summary and **~7.8 MiB** in floating bubble mode |
 | **Idle CPU Usage** | **< 0.05%** (stops frame loop at rest; 1Hz metric sampling only) |
 | **Platform & Display** | Windows 11 / Windows 10 20H2+, full multi-monitor and high-DPI (100%–200%) support |
 
@@ -107,7 +107,7 @@ Measured on Windows 11 with the `v1.0.1` release binary:
 
 ### Download & Run
 
-1. Download the standalone `xilan.exe` or `XiLan-v1.0.1-win64.zip` from [GitHub Releases](https://github.com/GitXMING/XiLan/releases/latest).
+1. Download the standalone `xilan.exe` or `XiLan-v1.0.2-win64.zip` from [GitHub Releases](https://github.com/GitXMING/XiLan/releases/latest).
 2. Run `xilan.exe` and accept the Windows UAC administrator prompt on first launch (required for native system memory cleanup).
 3. To enable **portable mode**, create an empty `config.toml` file in the same folder as `xilan.exe`.
 4. To start silently on boot without UAC prompts, right-click the system tray icon and enable **Silent Autostart (Admin)**.
