@@ -6,7 +6,7 @@ use windows::Win32::Graphics::DirectWrite::*;
 use windows::core::{PCWSTR, Result, w};
 use windows_numerics::{Matrix3x2, Vector2};
 
-use crate::cleaner::CLEANUP_OPERATIONS;
+use crate::cleaner::CleanupReport;
 use crate::config::DockMode;
 use crate::monitor::MetricsSnapshot;
 use crate::state::{Feedback, ThemeMode};
@@ -100,7 +100,6 @@ struct Fonts {
     button: IDWriteTextFormat,
     summary_label: IDWriteTextFormat,
     summary_value: IDWriteTextFormat,
-    toast: IDWriteTextFormat,
 }
 
 impl Foreground {
@@ -150,7 +149,6 @@ impl Foreground {
             button: create(cjk, 11.0, normal, center)?,
             summary_label: create(sans, 10.0, bold, center)?,
             summary_value: create(sans, 13.0, bold, center)?,
-            toast: create(cjk, 13.5, normal, center)?,
         };
         // Some GPU names are wider than the whole column. Keep the numeric slot
         // independent and let DirectWrite trim names at a complete glyph.
@@ -484,20 +482,6 @@ impl Canvas<'_> {
         } else {
             mix_color(self.palette.compact, self.palette.expanded, frame.details)
         };
-        let tint = if matches!(frame.feedback, Some(Feedback::Finished { report, .. })
-            if report.completed == CLEANUP_OPERATIONS && report.last_error == 0)
-        {
-            mix_color(
-                tint,
-                D2D1_COLOR_F {
-                    a: tint.a,
-                    ..self.palette.down
-                },
-                0.085 * frame.toast,
-            )
-        } else {
-            tint
-        };
         // Overwrite the inner part of the shadow in the same pass as the tint.
         unsafe {
             let previous = self.context.GetPrimitiveBlend();
@@ -536,33 +520,19 @@ impl Canvas<'_> {
         let rect = frame.shape;
         let sample = scene.metrics;
         if frame.dock == DockMode::Top {
-            let (compact, expanded, toast) = top_content_opacity(frame.details, frame.toast);
-            self.alpha = compact * reveal(rect.w, 372.0, 393.0);
+            let (compact, expanded) = top_content_opacity(frame.details);
+            self.alpha = compact;
             if self.alpha > 0.02 {
-                self.compact(rect, sample);
+                self.compact(rect, sample, frame.feedback);
             }
             self.alpha = expanded;
             if expanded > 0.02 {
-                self.expanded(rect, sample);
-            }
-            if toast > 0.02
-                && let Some(feedback) = frame.feedback
-            {
-                self.alpha = toast;
-                self.feedback(rect, feedback);
+                self.expanded(rect, sample, frame.feedback);
             }
         } else {
             self.alpha = 1.0 - reveal(rect.h, 35.0, 67.0);
             if self.alpha > 0.02 {
-                let center = rect.x + rect.w / 2.0;
-                for (i, height) in [9.0, 17.0, 12.0].into_iter().enumerate() {
-                    let x = center + (i as f32 - 1.0) * 5.5;
-                    let y = rect.y + (rect.h - height) / 2.0;
-                    self.fill(
-                        Rect::new(x - 1.75, y, 3.5, height, 1.75),
-                        self.palette.metric[i],
-                    );
-                }
+                self.bubble(rect, frame.feedback);
             }
             self.alpha = frame.summary_opacity();
             if self.alpha > 0.02 {
@@ -584,16 +554,57 @@ impl Canvas<'_> {
         }
     }
 
+    fn bubble(&self, rect: Rect, feedback: Option<Feedback>) {
+        let x = rect.x + rect.w / 2.0;
+        let y = rect.y + rect.h / 2.0;
+        match feedback {
+            Some(Feedback::Running) => self.clock(x, y, 7.0),
+            Some(Feedback::Finished { report, .. }) if report.success() => {
+                self.line((x - 7.0, y), (x - 2.0, y + 5.0), 2.0, self.palette.success);
+                self.line(
+                    (x - 3.0, y + 5.0),
+                    (x + 7.0, y - 5.0),
+                    2.0,
+                    self.palette.success,
+                );
+            }
+            Some(Feedback::Finished { .. }) => {
+                self.line((x, y - 7.0), (x, y + 2.0), 2.25, self.palette.warning);
+                self.fill(
+                    Rect::new(x - 1.4, y + 4.5, 2.8, 2.8, 1.4),
+                    self.palette.warning,
+                );
+            }
+            None => {
+                for (i, height) in [9.0, 17.0, 12.0].into_iter().enumerate() {
+                    let left = x + (i as f32 - 1.0) * 5.5;
+                    self.fill(
+                        Rect::new(left - 1.75, y - height / 2.0, 3.5, height, 1.75),
+                        self.palette.metric[i],
+                    );
+                }
+            }
+        }
+    }
+
     fn summary(&mut self, frame: Frame, sample: &MetricsSnapshot) {
         let x = frame.side_inner_left();
         let top = frame.shape.y;
         for (i, (label, value)) in metrics(sample).into_iter().enumerate() {
             let y = top + 7.0 + 39.0 * i as f32;
+            let busy = i == 1 && matches!(frame.feedback, Some(Feedback::Running));
+            if busy {
+                self.clock(x + 18.0, y + 6.0, 5.0);
+            }
             self.text(
                 label,
                 &self.fonts.summary_label,
-                Rect::new(x, y, SUMMARY_WIDTH, 13.0, 0.0),
-                self.palette.secondary,
+                Rect::new(if busy { x + 7.0 } else { x }, y, SUMMARY_WIDTH, 13.0, 0.0),
+                if busy {
+                    self.palette.up
+                } else {
+                    self.palette.secondary
+                },
             );
             self.text(
                 &label!("{value:.0}%"),
@@ -607,7 +618,11 @@ impl Canvas<'_> {
                 i,
             );
         }
-        self.side_network(sample, x + 7.0, top + 126.0, true);
+        if let Some(Feedback::Finished { report, .. }) = frame.feedback {
+            self.result(Rect::new(x, top + 126.0, SUMMARY_WIDTH, 37.0, 0.0), report);
+        } else {
+            self.side_network(sample, x + 7.0, top + 126.0, true);
+        }
         self.fill(
             Rect::new(
                 x + 12.0,
@@ -620,20 +635,30 @@ impl Canvas<'_> {
         );
     }
 
-    fn compact(&mut self, rect: Rect, sample: &MetricsSnapshot) {
+    fn compact(&mut self, rect: Rect, sample: &MetricsSnapshot, feedback: Option<Feedback>) {
         let x = rect.x + (rect.w - super::COMPACT_WIDTH) / 2.0;
         let y = rect.y + (rect.h - COMPACT_HEIGHT) / 2.0;
         for (index, (label, value)) in metrics(sample).into_iter().enumerate() {
             let left = x + 16.0 + 76.0 * index as f32;
-            self.fill(
-                Rect::new(left, y + 14.75, 5.5, 5.5, 2.75),
-                self.palette.metric[index],
-            );
+            let busy = index == 1 && matches!(feedback, Some(Feedback::Running));
+            if busy {
+                self.clock(left + 3.0, y + COMPACT_HEIGHT / 2.0, 5.5);
+            } else {
+                self.fill(
+                    Rect::new(left, y + 14.75, 5.5, 5.5, 2.75),
+                    self.palette.metric[index],
+                );
+            }
+            let label_x = left + if busy { 11.5 } else { 9.0 };
             self.text(
                 label,
                 &self.fonts.label,
-                Rect::new(left + 9.0, y + 0.6, 30.0, COMPACT_HEIGHT, 0.0),
-                self.palette.secondary,
+                Rect::new(label_x, y + 0.6, 30.0, COMPACT_HEIGHT, 0.0),
+                if busy {
+                    self.palette.up
+                } else {
+                    self.palette.secondary
+                },
             );
             let number = left + [36.5, 40.5, 37.0][index];
             self.text(
@@ -647,10 +672,14 @@ impl Canvas<'_> {
             Rect::new(x + 244.0, y + 10.0, 1.0 / self.scale, 15.0, 0.0),
             self.palette.rule,
         );
-        self.network(sample, x + 260.0, y + COMPACT_HEIGHT / 2.0, true);
+        if let Some(Feedback::Finished { report, .. }) = feedback {
+            self.result(Rect::new(x + 249.0, y, 138.0, COMPACT_HEIGHT, 0.0), report);
+        } else {
+            self.network(sample, x + 260.0, y + COMPACT_HEIGHT / 2.0, true);
+        }
     }
 
-    fn expanded(&mut self, rect: Rect, sample: &MetricsSnapshot) {
+    fn expanded(&mut self, rect: Rect, sample: &MetricsSnapshot, feedback: Option<Feedback>) {
         let x = rect.x + (rect.w - 382.0) / 2.0;
         let y = rect.y;
         self.text(
@@ -659,6 +688,9 @@ impl Canvas<'_> {
             Rect::new(x, y + 8.0, 96.0, 30.0, 0.0),
             self.palette.foreground,
         );
+        if let Some(feedback) = feedback {
+            self.panel_status(Rect::new(x + 53.0, y + 9.0, 135.0, 30.0, 0.0), feedback);
+        }
         let alpha = self.alpha;
         for (index, (label, value)) in metrics(sample).into_iter().enumerate() {
             let left = x + 134.0 * index as f32;
@@ -756,12 +788,17 @@ impl Canvas<'_> {
             );
             self.progress(Rect::new(x, top + 19.0, 148.0, 2.5, 1.25), value, index);
         }
-        self.text(
-            &memory_detail(sample),
-            &self.fonts.side_caption,
-            Rect::new(x, y + 60.0, 148.0, 16.0, 0.0),
-            self.palette.secondary,
-        );
+        let memory = Rect::new(x, y + 60.0, 148.0, 16.0, 0.0);
+        if let Some(feedback) = frame.feedback {
+            self.panel_status(memory, feedback);
+        } else {
+            self.text(
+                &memory_detail(sample),
+                &self.fonts.side_caption,
+                memory,
+                self.palette.secondary,
+            );
+        }
         for (index, gpu) in sample.gpus.iter().take(2).enumerate() {
             let left = x + index as f32 * 81.0;
             self.text(
@@ -782,10 +819,6 @@ impl Canvas<'_> {
             Rect::new(x, y + 169.0, 148.0, 1.0 / self.scale, 0.0),
             self.palette.rule,
         );
-        if let Some(feedback) = frame.feedback {
-            self.alpha *= frame.button_opacity(Action::Clean);
-            self.feedback(Rect::new(x - 5.0, y + 181.0, 158.0, 28.0, 8.0), feedback);
-        }
     }
 
     fn side_network(&mut self, sample: &MetricsSnapshot, x: f32, y: f32, compact: bool) {
@@ -818,39 +851,50 @@ impl Canvas<'_> {
         }
     }
 
-    fn feedback(&mut self, rect: Rect, feedback: Feedback) {
-        let (text, ink) = match feedback {
-            Feedback::Running => (label!("正在清理系统内存…"), self.palette.foreground),
-            Feedback::Finished { report, .. } if report.completed == 0 => {
-                (label!("内存清理失败"), self.palette.warning)
+    fn panel_status(&mut self, rect: Rect, feedback: Feedback) {
+        match feedback {
+            Feedback::Running => {
+                self.text("正在清理内存…", &self.fonts.button, rect, self.palette.up)
             }
-            Feedback::Finished { report, .. } => {
-                let amount = if report.freed_bytes >= GIB as u64 {
-                    label!("{:.1} GB", report.freed_bytes as f64 / GIB)
-                } else {
-                    label!("{:.0} MB", report.freed_bytes as f64 / MIB)
-                };
-                if report.completed == CLEANUP_OPERATIONS && report.last_error == 0 {
-                    if rect.w < 200.0 {
-                        (label!("✓ 已释放 {amount}"), self.palette.success)
-                    } else {
-                        (label!("✓ 已释放 {amount} 内存"), self.palette.success)
-                    }
-                } else {
-                    (label!("部分完成 · {amount}"), self.palette.warning)
-                }
-            }
+            Feedback::Finished { report, .. } => self.result(rect, report),
+        }
+    }
+
+    fn result(&mut self, rect: Rect, report: CleanupReport) {
+        let ink = if report.success() {
+            self.palette.success
+        } else {
+            self.palette.warning
         };
-        // A fixed text box avoids relayout on each frame of the feedback spring.
-        let width = rect.w.min(260.0);
-        let text_box = Rect::new(
-            rect.x + (rect.w - width) / 2.0,
-            rect.y + (rect.h - 26.0) / 2.0,
-            width,
-            26.0,
-            0.0,
+        let (title, amount) = cleanup_label(report);
+        if rect.w == SUMMARY_WIDTH {
+            let row = Rect { h: 18.0, ..rect };
+            self.text(title, &self.fonts.button, row, ink);
+            self.text(
+                &amount,
+                &self.fonts.button,
+                Rect {
+                    y: row.y + 19.0,
+                    ..row
+                },
+                ink,
+            );
+        } else {
+            self.text(&label!("{title} {amount}"), &self.fonts.button, rect, ink);
+        }
+    }
+
+    fn clock(&self, x: f32, y: f32, radius: f32) {
+        let ink = self.palette.up;
+        let size = 2.0 * radius;
+        let weight = (radius * 0.22).max(1.15);
+        self.stroke(
+            Rect::new(x - radius, y - radius, size, size, radius),
+            ink,
+            weight,
         );
-        self.text(&text, &self.fonts.toast, text_box, ink);
+        self.line((x, y - radius * 0.65), (x, y + 0.5), weight, ink);
+        self.line((x, y), (x + radius * 0.45, y + radius * 0.3), weight, ink);
     }
 
     fn line(&self, a: (f32, f32), b: (f32, f32), width: f32, ink: D2D1_COLOR_F) {
@@ -952,6 +996,7 @@ impl Canvas<'_> {
             }
             Action::Minimize => self.fill(Rect::new(x - 6.0, y - 0.9, 12.0, 1.8, 0.9), ink),
             Action::Clean => self.eraser(x, y, ink),
+            Action::Cleaning => self.clock(x, y, 7.0),
         }
     }
 
@@ -1008,13 +1053,35 @@ fn metrics(sample: &MetricsSnapshot) -> [(&'static str, f32); 3] {
     ]
 }
 
-fn top_content_opacity(details: f32, toast: f32) -> (f32, f32, f32) {
-    const TOAST_START: f32 = 0.35;
-    let compact = ((0.35 - details - toast) / 0.35).clamp(0.0, 1.0);
-    let expanded =
-        reveal(details, 0.35, 0.76) * ((TOAST_START - toast) / TOAST_START).clamp(0.0, 1.0);
-    let toast = ((toast - TOAST_START) / (1.0 - TOAST_START)).clamp(0.0, 1.0);
-    (compact, expanded, toast)
+fn cleanup_label(report: CleanupReport) -> (&'static str, Label) {
+    if report.completed == 0 {
+        return ("清理失败", label!("请重试"));
+    }
+    let Some(measurement) = report.measurement else {
+        let title = if report.completed < crate::cleaner::CLEANUP_OPERATIONS {
+            "部分完成"
+        } else {
+            "统计失败"
+        };
+        return (title, label!("释放量未知"));
+    };
+    let bytes = measurement.freed_bytes;
+    let amount = if bytes >= GIB as u64 {
+        label!("{:.1} GB", bytes as f64 / GIB)
+    } else {
+        label!("{:.0} MB", bytes as f64 / MIB)
+    };
+    let title = if report.success() {
+        "已释放"
+    } else {
+        "部分完成"
+    };
+    (title, amount)
+}
+
+fn top_content_opacity(details: f32) -> (f32, f32) {
+    let compact = ((0.35 - details) / 0.35).clamp(0.0, 1.0);
+    (compact, reveal(details, 0.35, 0.76))
 }
 
 fn outset(rect: Rect, distance: f32) -> Rect {
@@ -1134,21 +1201,26 @@ mod tests {
 
     #[test]
     fn top_text_layers_do_not_overlap_in_either_direction() {
-        assert_eq!(top_content_opacity(0.0, 0.0), (1.0, 0.0, 0.0));
-        assert_eq!(top_content_opacity(1.0, 0.0), (0.0, 1.0, 0.0));
-        assert_eq!(top_content_opacity(0.0, 1.0), (0.0, 0.0, 1.0));
+        assert_eq!(top_content_opacity(0.0), (1.0, 0.0));
+        assert_eq!(top_content_opacity(1.0), (0.0, 1.0));
         for details in 0..=100 {
-            for toast in 0..=100 {
-                let (compact, expanded, toast) =
-                    top_content_opacity(details as f32 / 100.0, toast as f32 / 100.0);
-                assert!(
-                    [compact, expanded, toast]
-                        .iter()
-                        .filter(|&&alpha| alpha > 0.0)
-                        .count()
-                        <= 1
-                );
-            }
+            let (compact, expanded) = top_content_opacity(details as f32 / 100.0);
+            assert!(compact == 0.0 || expanded == 0.0);
         }
+    }
+
+    #[test]
+    fn distinguishes_missing_measurements_from_zero_and_partial_cleanup() {
+        let mut report = CleanupReport::default();
+        assert_eq!(cleanup_label(report).0, "清理失败");
+        report.completed = crate::cleaner::CLEANUP_OPERATIONS;
+        assert_eq!(cleanup_label(report).0, "统计失败");
+        report.measurement = Some(Default::default());
+        assert_eq!(&*cleanup_label(report).1, "0 MB");
+        report.completed -= 1;
+        assert_eq!(cleanup_label(report).0, "部分完成");
+        report.measurement = None;
+        let (title, amount) = cleanup_label(report);
+        assert_eq!((title, &*amount), ("部分完成", "释放量未知"));
     }
 }

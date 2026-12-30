@@ -10,7 +10,7 @@
 
 [![Platform](https://img.shields.io/badge/Windows-11%20%7C%2010%2020H2%2B-0078D6?logo=windows)](https://github.com/GitXMING/XiLan/releases/latest)
 [![Rust](https://img.shields.io/badge/Rust-Edition%202024-DEA584?logo=rust)](https://www.rust-lang.org/)
-[![Release](https://img.shields.io/badge/Release-v1.0.0-2EA44F)](https://github.com/GitXMING/XiLan/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v1.0.1-2EA44F)](https://github.com/GitXMING/XiLan/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 
 </div>
@@ -58,7 +58,7 @@ All live figures use tabular/monospace numerals with fixed slot widths to preven
 
 - **Unified Triggers**: Monochrome vector icon button inside the expanded panel and "Clean Memory" in the system tray context menu.
 - **Six Native Cleanup Operations**: Executed asynchronously on a background thread via `ntdll.dll!NtSetSystemInformation`—emptying Working Sets, purging the System File Cache, flushing the Modified Page List, clearing the Standby List and Low-Priority Standby List, and triggering Combine Memory Lists.
-- **Smooth Feedback**: Keeps the UI responsive throughout cleanup, displays the exact amount of freed memory upon completion, and smoothly springs back.
+- **Non-Blocking Background UX**: Clicking from the panel responds immediately and collapses right back to the compact bar or side summary without locking hover, dragging, or view switching (tray triggers preserve the current view). A subtle clock indicator marks the `MEM` area and floating bubble while running, followed by brief in-place feedback of freed memory (or status) and immediate memory readout refresh upon completion.
 
 ### 3. Liquid-Glass Visuals & Dynamic Island / Side-Dock UX
 
@@ -92,11 +92,11 @@ To stay focused, clean, and ultra-lightweight, XiLan intentionally does **not** 
 
 ## Measured Performance
 
-Measured on Windows 11 with the `v1.0.0` release binary:
+Measured on Windows 11 with the `v1.0.1` release binary:
 
 | Metric | Measured Result |
 | --- | --- |
-| **Binary Size** | Single portable `.exe` at **~659 KB** (674,816 bytes), zero external DLL or runtime dependencies; embeds a 10-size (16–256px) icon, Windows **Segment Heap**, `PerMonitorV2` DPI awareness, and `requireAdministrator` manifest |
+| **Binary Size** | Single portable `.exe` at **~661 KB** (676,352 bytes), zero external DLL or runtime dependencies; embeds a 10-size (16–256px) icon, Windows **Segment Heap**, `PerMonitorV2` DPI awareness, and `requireAdministrator` manifest |
 | **Resident Memory** | **~7.5 MiB** in compact mode, **~9.5 MiB** in expanded mode, settling back to **~8.5 MiB** after continuous interaction |
 | **Idle CPU Usage** | **< 0.05%** (stops frame loop at rest; 1Hz metric sampling only) |
 | **Platform & Display** | Windows 11 / Windows 10 20H2+, full multi-monitor and high-DPI (100%–200%) support |
@@ -107,7 +107,7 @@ Measured on Windows 11 with the `v1.0.0` release binary:
 
 ### Download & Run
 
-1. Download the standalone `xilan.exe` or `XiLan-v1.0.0-win64.zip` from [GitHub Releases](https://github.com/GitXMING/XiLan/releases/latest).
+1. Download the standalone `xilan.exe` or `XiLan-v1.0.1-win64.zip` from [GitHub Releases](https://github.com/GitXMING/XiLan/releases/latest).
 2. Run `xilan.exe` and accept the Windows UAC administrator prompt on first launch (required for native system memory cleanup).
 3. To enable **portable mode**, create an empty `config.toml` file in the same folder as `xilan.exe`.
 4. To start silently on boot without UAC prompts, right-click the system tray icon and enable **Silent Autostart (Admin)**.

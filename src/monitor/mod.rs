@@ -34,14 +34,11 @@ pub struct MetricsSnapshot {
 }
 
 impl MetricsSnapshot {
-    pub fn refresh_memory(&mut self) {
-        if let Ok(memory) = memory::status() {
-            self.mem_total_bytes = memory.ullTotalPhys;
-            self.mem_used_bytes = memory.ullTotalPhys.saturating_sub(memory.ullAvailPhys);
-            if self.mem_total_bytes != 0 {
-                self.mem_percent =
-                    (100.0 * self.mem_used_bytes as f64 / self.mem_total_bytes as f64) as f32;
-            }
+    pub fn set_memory(&mut self, total: u64, available: u64) {
+        self.mem_total_bytes = total;
+        self.mem_used_bytes = total.saturating_sub(available);
+        if total != 0 {
+            self.mem_percent = (100.0 * self.mem_used_bytes as f64 / total as f64) as f32;
         }
     }
 }
@@ -56,7 +53,9 @@ pub struct Sampler {
 impl Sampler {
     pub fn sample(&mut self, output: &mut MetricsSnapshot) {
         output.cpu_percent = self.cpu.sample().unwrap_or(0.0);
-        output.refresh_memory();
+        if let Ok(memory) = memory::status() {
+            output.set_memory(memory.ullTotalPhys, memory.ullAvailPhys);
+        }
         (output.net_down_bps, output.net_up_bps) =
             self.network.sample(Instant::now()).unwrap_or_default();
         self.gpu.sample(&mut output.gpus);

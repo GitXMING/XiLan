@@ -3,8 +3,6 @@ mod d2d;
 mod spring;
 pub mod theme;
 
-use std::time::Instant;
-
 use windows::Win32::Foundation::HWND;
 use windows::core::Result;
 
@@ -59,6 +57,7 @@ impl Rect {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Action {
     Clean,
+    Cleaning,
     Dock(DockMode),
     Collapse,
     Minimize,
@@ -68,6 +67,7 @@ impl Action {
     pub fn hint(self) -> &'static str {
         match self {
             Self::Clean => "清理内存",
+            Self::Cleaning => "清理中…",
             Self::Dock(DockMode::Left) => "停靠左侧",
             Self::Dock(DockMode::Right) => "停靠右侧",
             Self::Dock(DockMode::Top) => "回到顶部",
@@ -90,7 +90,6 @@ pub struct Frame {
     pub dock: DockMode,
     view: crate::state::View,
     pub details: f32,
-    pub toast: f32,
     pub opacity: f32,
     pub feedback: Option<Feedback>,
 }
@@ -111,9 +110,11 @@ impl Frame {
     // Rendering and hit testing share the same bounds, even during a transition.
     pub fn buttons(self) -> [Option<(Rect, Action)>; 3] {
         use crate::state::View;
-        if self.feedback.is_some() {
-            return [None; 3];
-        }
+        let clean = if matches!(self.feedback, Some(Feedback::Running)) {
+            Action::Cleaning
+        } else {
+            Action::Clean
+        };
         let button = |action, x, y| {
             (self.button_opacity(action) > 0.0).then_some((
                 Rect::new(x, self.shape.y + y, ACTION_WIDTH, 30.0, 9.0),
@@ -146,7 +147,7 @@ impl Frame {
         [
             button(first, x, y),
             button(second, x + ACTION_STEP, y),
-            button(Action::Clean, x + ACTION_STEP * 2.0, y),
+            button(clean, x + ACTION_STEP * 2.0, y),
         ]
     }
 
@@ -167,8 +168,6 @@ pub struct Motion {
     radius: Spring,
     slide: Spring,
     details: Spring,
-    toast: Spring,
-    toast_feedback: Option<Feedback>,
     opacity: Spring,
 }
 
@@ -190,28 +189,18 @@ impl Motion {
             radius: Spring::new(if top { 17.5 } else { SIDE_RADIUS }),
             slide: Spring::new(if top { 0.0 } else { SIDE_RADIUS }),
             details: Spring::new(0.0),
-            toast: Spring::new(0.0),
-            toast_feedback: None,
             opacity: Spring::new(100.0),
         }
     }
 
-    pub fn target(&mut self, state: &IslandState, now: Instant) {
+    pub fn target(&mut self, state: &IslandState) {
         self.opacity.target = if state.suppressed { 0.0 } else { 100.0 };
         self.details.target = 0.0;
-        self.toast.target = 0.0;
         match state.mode() {
             IslandUiState::TopCompact => self.size(COMPACT_WIDTH, COMPACT_HEIGHT, 8.0, 17.5),
             IslandUiState::TopExpanded => {
                 self.size(422.0, EXPANDED_HEIGHT, 8.0, 23.0);
                 self.details.target = 100.0;
-            }
-            IslandUiState::CleaningRunning | IslandUiState::CleaningResult { .. } => {
-                self.toast_feedback = state.feedback;
-                let finished = matches!(state.mode(), IslandUiState::CleaningResult { report, started_at }
-                    if report.completed != 0 && now >= started_at);
-                self.size(if finished { 300.0 } else { 310.0 }, 46.0, 8.0, 23.0);
-                self.toast.target = 100.0;
             }
             IslandUiState::SideSummary => self.side(SUMMARY_WIDTH, SUMMARY_HEIGHT),
             IslandUiState::SideRevealed => {
@@ -256,7 +245,6 @@ impl Motion {
             &mut self.radius,
             &mut self.slide,
             &mut self.details,
-            &mut self.toast,
             &mut self.opacity,
         ] {
             spring.step(seconds);
@@ -271,7 +259,6 @@ impl Motion {
             self.radius,
             self.slide,
             self.details,
-            self.toast,
             self.opacity,
         ]
         .iter()
@@ -295,15 +282,8 @@ impl Motion {
             dock: state.dock,
             view: state.view,
             details: (self.details.value / 100.0).clamp(0.0, 1.0),
-            toast: (self.toast.value / 100.0).clamp(0.0, 1.0),
             opacity: (self.opacity.value / 100.0).clamp(0.0, 1.0),
-            feedback: state.feedback.or_else(|| {
-                if state.dock == DockMode::Top && self.toast.value > 0.0 {
-                    self.toast_feedback
-                } else {
-                    None
-                }
-            }),
+            feedback: state.feedback,
         }
     }
 }
@@ -348,7 +328,7 @@ impl Renderer {
 mod tests {
     use super::*;
     use crate::cleaner::CleanupReport;
-    use std::time::Duration;
+    use std::time::Instant;
 
     #[test]
     fn expanded_controls_share_a_baseline_and_leave_drag_gaps() {
@@ -356,7 +336,7 @@ mod tests {
             let mut state = IslandState::new(dock);
             let mut motion = Motion::new(dock);
             state.reveal(Instant::now());
-            motion.target(&state, Instant::now());
+            motion.target(&state);
             motion.step(1.0);
             let frame = motion.frame(&state);
             let controls = frame.buttons().map(Option::unwrap);
@@ -366,8 +346,12 @@ mod tests {
                 assert_eq!((a.y, a.w, a.h, a.radius), (b.y, b.w, b.h, b.radius));
                 assert!(b.x - (a.x + a.w) >= 5.0);
             }
-            state.start_cleanup();
-            assert!(motion.frame(&state).buttons().iter().all(Option::is_none));
+            state.start_cleanup(false);
+            let busy = motion.frame(&state).buttons().map(Option::unwrap);
+            assert_eq!(busy[..2], controls[..2]);
+            assert_eq!(busy[2].1, Action::Cleaning);
+            state.finish_cleanup(CleanupReport::default(), Instant::now());
+            assert_eq!(motion.frame(&state).buttons().map(Option::unwrap), controls);
         }
     }
 
@@ -377,7 +361,7 @@ mod tests {
             let mut state = IslandState::new(dock);
             let mut motion = Motion::new(dock);
             let mut frame = |state: &IslandState| {
-                motion.target(state, Instant::now());
+                motion.target(state);
                 motion.step(1.0);
                 motion.frame(state)
             };
@@ -408,34 +392,21 @@ mod tests {
     }
 
     #[test]
-    fn retains_cleanup_text_while_the_toast_fades_out() {
-        let now = Instant::now();
-        let mut state = IslandState::new(DockMode::Top);
-        let mut motion = Motion::new(DockMode::Top);
-        state.finish_cleanup(
-            CleanupReport {
-                freed_bytes: 640 * 1024 * 1024,
-                ..Default::default()
-            },
-            now,
-        );
-        motion.target(&state, now);
-        motion.step(2.0);
-        let later = now + Duration::from_secs(2);
-        state.update(later, false, false);
-        assert!(state.feedback.is_none());
-
-        motion.target(&state, later);
-        motion.step(0.08);
-        let fade = motion.frame(&state);
-        assert!((0.35..1.0).contains(&fade.toast));
-        assert!(
-            matches!(fade.feedback, Some(Feedback::Finished { report, .. }) if report.freed_bytes == 640 * 1024 * 1024)
-        );
-
-        motion.step(2.0);
-        let compact = motion.frame(&state);
-        assert_eq!(compact.toast, 0.0);
-        assert!(compact.feedback.is_none());
+    fn feedback_never_resizes_the_monitor_or_bubble() {
+        for dock in [DockMode::Top, DockMode::Left, DockMode::Right] {
+            let mut state = IslandState::new(dock);
+            let mut motion = Motion::new(dock);
+            state.minimize();
+            motion.target(&state);
+            motion.step(2.0);
+            let shape = motion.frame(&state).shape;
+            state.start_cleanup(false);
+            motion.target(&state);
+            assert!(!motion.animating());
+            state.finish_cleanup(CleanupReport::default(), Instant::now());
+            motion.target(&state);
+            assert!(!motion.animating());
+            assert_eq!(motion.frame(&state).shape, shape);
+        }
     }
 }

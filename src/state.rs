@@ -13,11 +13,6 @@ pub enum ThemeMode {
 pub enum IslandUiState {
     TopCompact,
     TopExpanded,
-    CleaningRunning,
-    CleaningResult {
-        report: CleanupReport,
-        started_at: Instant,
-    },
     SideSummary,
     SideRevealed,
     SideBubble,
@@ -37,6 +32,18 @@ pub enum Feedback {
         report: CleanupReport,
         since: Instant,
     },
+}
+
+impl Feedback {
+    fn deadline(self) -> Option<Instant> {
+        match self {
+            Feedback::Running => None,
+            Feedback::Finished { report, since } => {
+                let millis = if report.success() { 1200 } else { 1800 };
+                Some(since + Duration::from_millis(millis))
+            }
+        }
+    }
 }
 
 pub struct IslandState {
@@ -63,29 +70,18 @@ impl IslandState {
     }
 
     pub fn mode(&self) -> IslandUiState {
-        match (self.dock, self.view, self.feedback) {
-            (DockMode::Top, _, Some(Feedback::Running)) => IslandUiState::CleaningRunning,
-            (DockMode::Top, _, Some(Feedback::Finished { report, since })) => {
-                IslandUiState::CleaningResult {
-                    report,
-                    started_at: since,
-                }
-            }
-            (DockMode::Top, View::Expanded, None) => IslandUiState::TopExpanded,
-            (DockMode::Top, _, None) => IslandUiState::TopCompact,
-            (_, View::Expanded, _) => IslandUiState::SideRevealed,
-            (_, View::Bubble, _) => IslandUiState::SideBubble,
+        match (self.dock, self.view) {
+            (DockMode::Top, View::Expanded) => IslandUiState::TopExpanded,
+            (DockMode::Top, _) => IslandUiState::TopCompact,
+            (_, View::Expanded) => IslandUiState::SideRevealed,
+            (_, View::Bubble) => IslandUiState::SideBubble,
             _ => IslandUiState::SideSummary,
         }
     }
 
     pub fn dock_at(&mut self, dock: DockMode) {
         self.dock = dock;
-        self.view = if dock != DockMode::Top && self.feedback.is_some() {
-            View::Expanded
-        } else {
-            View::Compact
-        };
+        self.view = View::Compact;
         self.clear_timers();
         self.top_rearm = false;
     }
@@ -106,7 +102,7 @@ impl IslandState {
     }
 
     pub fn click_side(&mut self) {
-        if self.dock != DockMode::Top && self.feedback.is_none() {
+        if self.dock != DockMode::Top {
             self.view = match self.view {
                 View::Compact => View::Expanded,
                 View::Expanded | View::Bubble => View::Compact,
@@ -115,17 +111,22 @@ impl IslandState {
     }
 
     pub fn minimize(&mut self) {
-        if self.dock != DockMode::Top && self.feedback.is_none() {
+        if self.dock != DockMode::Top {
             self.view = View::Bubble;
         }
     }
 
-    pub fn start_cleanup(&mut self) {
+    pub fn cleaning(&self) -> bool {
+        matches!(self.feedback, Some(Feedback::Running))
+    }
+
+    pub fn start_cleanup(&mut self, from_panel: bool) {
         self.feedback = Some(Feedback::Running);
-        if self.dock != DockMode::Top {
-            self.view = View::Expanded;
+        if from_panel {
+            self.view = View::Compact;
+            self.top_rearm = self.dock == DockMode::Top;
+            self.clear_timers();
         }
-        self.clear_timers();
     }
 
     pub fn finish_cleanup(&mut self, report: CleanupReport, now: Instant) {
@@ -133,18 +134,12 @@ impl IslandState {
     }
 
     pub fn update(&mut self, now: Instant, hovered: bool, dragging: bool) {
-        if let Some(feedback) = self.feedback {
-            match feedback {
-                Feedback::Finished { since, .. } if now - since >= Duration::from_millis(1900) => {
-                    self.feedback = None;
-                    self.clear_timers();
-                    if self.dock == DockMode::Top {
-                        self.view = View::Compact;
-                        self.top_rearm = hovered;
-                    }
-                }
-                _ => return,
-            }
+        if self
+            .feedback
+            .and_then(Feedback::deadline)
+            .is_some_and(|end| now >= end)
+        {
+            self.feedback = None;
         }
         if self.suppressed || dragging || self.dock != DockMode::Top {
             self.clear_timers();
@@ -173,23 +168,15 @@ impl IslandState {
     }
 
     pub fn deadline(&self) -> Option<Instant> {
-        match self.feedback {
-            Some(Feedback::Finished { since, .. }) => {
-                return Some(since + Duration::from_millis(1900));
-            }
-            Some(Feedback::Running) => return None,
-            None => {}
-        }
-        if self.suppressed || self.dock != DockMode::Top {
-            return None;
-        }
-        if self.view == View::Expanded {
+        let feedback = self.feedback.and_then(Feedback::deadline);
+        let hover = if self.view == View::Expanded {
             self.leave_since
                 .map(|since| since + Duration::from_millis(260))
         } else {
             self.hover_since
                 .map(|since| since + Duration::from_millis(180))
-        }
+        };
+        hover.into_iter().chain(feedback).min()
     }
 
     fn clear_timers(&mut self) {
@@ -218,25 +205,54 @@ mod tests {
         state.update(at(441), false, false);
         assert_eq!(state.view, View::Compact);
 
-        state.start_cleanup();
-        assert!(matches!(state.mode(), IslandUiState::CleaningRunning));
+        state.reveal(at(500));
+        state.start_cleanup(true);
+        state.update(at(501), true, false);
+        state.update(at(5000), true, false);
+        assert!(state.cleaning());
+        assert_eq!(state.view, View::Compact);
+        state.update(at(5010), false, false);
+        state.update(at(5020), true, false);
+        state.update(at(5200), true, false);
+        assert_eq!(state.view, View::Expanded);
         state.finish_cleanup(
             CleanupReport {
-                freed_bytes: 640 * 1024 * 1024,
+                measurement: Some(Default::default()),
                 completed: 6,
                 last_error: 0,
             },
-            at(550),
+            at(5300),
         );
-        state.update(at(2449), true, false);
-        assert!(matches!(state.mode(), IslandUiState::CleaningResult { .. }));
-        state.update(at(2450), true, false);
-        state.update(at(2700), true, false);
-        assert!(matches!(state.mode(), IslandUiState::TopCompact));
-        state.update(at(2701), false, false);
-        state.update(at(2702), true, false);
-        state.update(at(2882), true, false);
-        assert_eq!(state.view, View::Expanded);
+        assert!(!state.cleaning());
+        state.update(at(5310), false, false);
+        assert_eq!(state.deadline(), Some(at(5570)));
+        state.update(at(5570), false, false);
+        assert_eq!(state.view, View::Compact);
+        assert_eq!(state.deadline(), Some(at(6500)));
+        state.update(at(6500), false, false);
+        assert!(state.feedback.is_none());
+    }
+
+    #[test]
+    fn tray_cleanup_does_not_change_view_and_failure_can_be_retried() {
+        for dock in [DockMode::Top, DockMode::Left, DockMode::Right] {
+            let mut state = IslandState::new(dock);
+            state.minimize();
+            let view = state.view;
+            state.start_cleanup(false);
+            assert_eq!(state.view, view);
+            state.suppress(true);
+            let now = Instant::now();
+            state.finish_cleanup(CleanupReport::default(), now);
+            assert!(!state.cleaning());
+            assert_eq!(state.deadline(), Some(now + Duration::from_millis(1800)));
+            state.suppress(false);
+            assert_eq!(state.view, view);
+            state.start_cleanup(false);
+            state.update(now + Duration::from_secs(10), false, false);
+            assert!(state.cleaning());
+            assert_eq!(state.view, view);
+        }
     }
 
     #[test]
@@ -261,14 +277,19 @@ mod tests {
             assert!(matches!(state.mode(), IslandUiState::SideBubble));
             state.click_side();
             assert_eq!(state.view, View::Compact);
-            state.start_cleanup();
+            state.click_side();
+            state.start_cleanup(true);
+            assert_eq!(state.view, View::Compact);
+            state.click_side();
+            assert_eq!(state.view, View::Expanded);
             state.click_side();
             state.minimize();
-            assert_eq!(state.view, View::Expanded);
+            assert_eq!(state.view, View::Bubble);
             state.finish_cleanup(CleanupReport::default(), later);
-            state.update(later + Duration::from_millis(1900), false, false);
+            state.update(later + Duration::from_millis(1800), false, false);
             assert!(state.feedback.is_none());
             assert!(state.deadline().is_none());
+            assert_eq!(state.view, View::Bubble);
             state.dock_at(dock);
             assert_eq!(state.view, View::Compact);
         }

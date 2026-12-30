@@ -2,7 +2,8 @@ use std::cell::{Cell, RefCell};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{
-    COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WAIT_FAILED, WPARAM,
+    COLORREF, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WAIT_FAILED, WAIT_OBJECT_0,
+    WPARAM,
 };
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -20,7 +21,7 @@ use windows::Win32::UI::Shell::NIN_SELECT;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, Error, PCWSTR, Result, w};
 
-use crate::cleaner::{Cleaner, CleanupReport, WM_APP_CLEAN_DONE};
+use crate::cleaner::{Cleaner, CleanupReport};
 use crate::config::{Config, DockMode};
 use crate::monitor::{MetricsSnapshot, Monitor, WM_APP_METRICS_UPDATED};
 use crate::render::{
@@ -45,7 +46,6 @@ enum Event {
     Exit,
     Reveal,
     Metrics,
-    CleanDone,
     Settings,
     Theme,
     Layout,
@@ -69,12 +69,16 @@ unsafe extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    // TrackPopupMenu runs a nested loop. Let the outer loop process cancellation
+    // and exit even if the pointer is still over a disabled cleanup item.
+    if matches!(msg, WM_CANCELMODE | WM_CLOSE) {
+        let _ = unsafe { EndMenu() };
+    }
     let event = match msg {
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
         WM_CLOSE => Event::Exit,
         WM_APP_SHOW => Event::Reveal,
         WM_APP_METRICS_UPDATED => Event::Metrics,
-        WM_APP_CLEAN_DONE => Event::CleanDone,
         WM_APP_SETTINGS => Event::Settings,
         WM_DPICHANGED => Event::Layout,
         WM_DISPLAYCHANGE => Event::ResetRenderer,
@@ -537,9 +541,18 @@ struct Press {
     action: Option<Action>,
     moved: bool,
     threshold: f32,
+    release_pending: bool,
 }
 
 impl Press {
+    fn missed_release(&mut self, down: bool) -> bool {
+        // GetAsyncKeyState can see the button go up just before WM_LBUTTONUP
+        // reaches this thread. Give the real click one more message pump turn.
+        let pending = self.release_pending;
+        self.release_pending = !down;
+        pending && !down
+    }
+
     fn track(&mut self, point: POINT) {
         let distance = (point.x - self.point.x)
             .abs()
@@ -611,36 +624,42 @@ impl FrameTimer {
         })
     }
 
-    fn wait(&self, duration: Duration, animate: bool) -> Result<()> {
-        if duration.is_zero() {
-            return Ok(());
+    fn wait(&self, duration: Duration, animate: bool, cleanup: Option<HANDLE>) -> Result<bool> {
+        if duration.is_zero() && cleanup.is_none() {
+            return Ok(false);
         }
-        let timeout = duration
+        let mut timeout = duration
             .as_nanos()
             .div_ceil(1_000_000)
-            .min(u128::from(u32::MAX - 1)) as u32;
-        let status = unsafe {
-            if let Some(timer) = self.0.as_ref().filter(|_| animate) {
-                let due_time = -(duration.as_nanos().div_ceil(100).min(i64::MAX as u128) as i64);
-                if SetWaitableTimer(timer.0, &due_time, 0, None, None, false).is_ok() {
-                    MsgWaitForMultipleObjectsEx(
-                        Some(&[timer.0]),
-                        timeout + 2,
-                        QS_ALLINPUT,
-                        MWMO_INPUTAVAILABLE,
-                    )
-                } else {
-                    MsgWaitForMultipleObjectsEx(None, timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
-                }
-            } else {
-                MsgWaitForMultipleObjectsEx(None, timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
+            .min(u128::from(u32::MAX - 2)) as u32;
+        let mut handles = [HANDLE::default(); 2];
+        let mut count = 0;
+        if let Some(worker) = cleanup {
+            handles[0] = worker;
+            count = 1;
+        }
+        if let Some(timer) = self.0.as_ref().filter(|_| animate && !duration.is_zero()) {
+            let due_time = -(duration.as_nanos().div_ceil(100).min(i64::MAX as u128) as i64);
+            if unsafe { SetWaitableTimer(timer.0, &due_time, 0, None, None, false) }.is_ok() {
+                handles[count] = timer.0;
+                count += 1;
+                timeout += 2;
             }
+        }
+        let status = unsafe {
+            MsgWaitForMultipleObjectsEx(
+                Some(&handles[..count]),
+                timeout,
+                QS_ALLINPUT,
+                MWMO_INPUTAVAILABLE,
+            )
         };
         if status == WAIT_FAILED {
-            Err(Error::from_thread())
-        } else {
-            Ok(())
+            return Err(Error::from_thread());
         }
+        // A signaled thread handle means execution (including privilege restoration)
+        // has ended. Only then may the UI collect the result without blocking.
+        Ok(cleanup.is_some() && status == WAIT_OBJECT_0)
     }
 }
 
@@ -771,10 +790,18 @@ impl App {
             {
                 deadline = deadline.min(pending);
             }
-            timer.wait(
+            if timer.wait(
                 deadline.saturating_duration_since(Instant::now()),
                 self.next_frame.is_some(),
-            )?;
+                self.cleaner.handle(),
+            )? && let Some(report) = self.cleaner.take_result()
+            {
+                if let Some(memory) = report.measurement {
+                    self.metrics.set_memory(memory.total, memory.available);
+                }
+                self.state.finish_cleanup(report, Instant::now());
+                self.dirty = true;
+            }
         }
         Ok(())
     }
@@ -807,13 +834,6 @@ impl App {
             Event::Metrics => {
                 self.monitor.copy_to(&mut self.metrics);
                 self.dirty = true;
-            }
-            Event::CleanDone => {
-                if let Some(report) = self.cleaner.take_result() {
-                    self.metrics.refresh_memory();
-                    self.state.finish_cleanup(report, now);
-                    self.dirty = true;
-                }
             }
             Event::Settings => {
                 let mut menu = None;
@@ -887,6 +907,7 @@ impl App {
                                 action: self.action_at(point),
                                 moved: false,
                                 threshold: 4.0 * self.place.scale,
+                                release_pending: false,
                             });
                             self.next_pointer = now;
                         }
@@ -915,10 +936,10 @@ impl App {
             self.state.dock,
             self.config.hide_on_fullscreen,
             self.autostart,
-            self.state.feedback.is_some(),
+            self.state.cleaning(),
         )? {
             match command {
-                Command::Island(action) => self.action(action)?,
+                Command::Island(action) => self.action(action, false)?,
                 Command::Exit => self.quit = true,
                 Command::Fullscreen => {
                     self.config.hide_on_fullscreen = !self.config.hide_on_fullscreen;
@@ -936,7 +957,7 @@ impl App {
         Ok(())
     }
 
-    fn action(&mut self, action: Action) -> Result<()> {
+    fn action(&mut self, action: Action, from_panel: bool) -> Result<()> {
         match action {
             Action::Dock(dock) => {
                 let ratio = if dock == DockMode::Top {
@@ -951,19 +972,21 @@ impl App {
             }
             Action::Collapse => self.state.click_side(),
             Action::Minimize => self.state.minimize(),
-            Action::Clean if self.state.feedback.is_none() => {
-                match self.cleaner.start(self.windows.island.0) {
-                    Ok(true) => self.state.start_cleanup(),
-                    Ok(false) => {}
-                    Err(_) => {
-                        self.state.start_cleanup();
-                        self.state
-                            .finish_cleanup(CleanupReport::default(), Instant::now());
-                    }
+            Action::Clean if !self.state.cleaning() => {
+                match self.cleaner.start() {
+                    Ok(true) => self.state.start_cleanup(from_panel),
+                    Ok(false) => return Ok(()),
+                    Err(error) => self.state.finish_cleanup(
+                        CleanupReport {
+                            last_error: error.raw_os_error().unwrap_or(-1),
+                            ..Default::default()
+                        },
+                        Instant::now(),
+                    ),
                 }
                 self.dirty = true;
             }
-            Action::Clean => {}
+            Action::Clean | Action::Cleaning => {}
         }
         Ok(())
     }
@@ -990,19 +1013,20 @@ impl App {
                     POINTER_PERIOD
                 };
             self.cursor = cursor();
-            if self.press.is_some() {
+            if let Some(press) = &mut self.press {
                 if unsafe { GetCapture() } != self.windows.input.0
                     || unsafe { GetAsyncKeyState(i32::from(VK_ESCAPE.0)) } < 0
                     || self.cursor.is_none()
                 {
                     self.cancel_press()?;
                 } else if let Some(point) = self.cursor {
-                    if button_is_down() {
-                        self.drag(point)?;
-                    } else {
+                    let down = button_is_down();
+                    if press.missed_release(down) {
                         // A background, no-activate window can miss the up event
                         // outside its region. Polling may finish a drag, never a click.
                         self.release(point, false)?;
+                    } else if down {
+                        self.drag(point)?;
                     }
                 }
             }
@@ -1014,7 +1038,7 @@ impl App {
         });
         self.state.update(now, hovered, self.press.is_some());
         self.dirty |= previous != (self.state.view, self.state.feedback.is_some());
-        self.motion.target(&self.state, now);
+        self.motion.target(&self.state);
         if self.motion.animating() && self.next_frame.is_none() {
             self.last_step = now;
             self.next_frame = Some(now + self.display.frame_period);
@@ -1138,7 +1162,7 @@ impl App {
             }
         } else if allow_click && press.action == self.action_at(point) {
             if let Some(action) = press.action {
-                self.action(action)?;
+                self.action(action, true)?;
             } else {
                 let (x, y) = self.place.local(point);
                 if self.frame().shape.contains(x, y) {
@@ -1220,6 +1244,7 @@ mod tests {
                 action,
                 moved: false,
                 threshold: 6.0,
+                release_pending: false,
             };
             press.track(POINT { x: 77, y: 214 });
             assert!(!press.moved);
@@ -1227,6 +1252,22 @@ mod tests {
             press.track(press.point);
             assert!(press.moved);
         }
+    }
+
+    #[test]
+    fn polling_allows_the_real_release_message_to_arrive() {
+        let mut press = Press {
+            point: POINT::default(),
+            offset: (0.0, 0.0),
+            action: Some(Action::Clean),
+            moved: false,
+            threshold: 4.0,
+            release_pending: false,
+        };
+        assert!(!press.missed_release(false));
+        assert!(!press.missed_release(true));
+        assert!(!press.missed_release(false));
+        assert!(press.missed_release(false));
     }
 
     #[test]
@@ -1273,6 +1314,7 @@ mod tests {
                 action: None,
                 moved: true,
                 threshold: 4.0 * scale,
+                release_pending: false,
             };
             for x in [-2430, -1820, -790, -120] {
                 let (dock, ratio) = press.target(display, POINT { x, y: -20 }, DockMode::Top);
@@ -1391,7 +1433,7 @@ mod tests {
                         continue;
                     }
                     state.view = view;
-                    motion.target(&state, Instant::now());
+                    motion.target(&state);
                     for elapsed in [0.09, 1.0] {
                         motion.step(elapsed);
                         renderer

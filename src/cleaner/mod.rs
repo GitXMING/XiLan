@@ -1,15 +1,13 @@
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::thread;
-use std::time::Duration;
+use std::os::windows::io::AsRawHandle;
+use std::thread::{self, JoinHandle};
 
 use windows::Win32::Foundation::{
-    ERROR_NOT_ALL_ASSIGNED, GetLastError, HANDLE, HWND, LPARAM, NTSTATUS, STATUS_ACCESS_DENIED,
+    ERROR_NOT_ALL_ASSIGNED, GetLastError, HANDLE, NTSTATUS, STATUS_ACCESS_DENIED,
     STATUS_ACCESS_DISABLED_BY_POLICY_DEFAULT, STATUS_ACCESS_DISABLED_BY_POLICY_OTHER,
     STATUS_ACCESS_DISABLED_BY_POLICY_PATH, STATUS_ACCESS_DISABLED_BY_POLICY_PUBLISHER,
     STATUS_ACCESS_DISABLED_NO_SAFER_UI_BY_POLICY, STATUS_ELEVATION_REQUIRED,
-    STATUS_NO_SUCH_PRIVILEGE, STATUS_PRIVILEGE_NOT_HELD, WPARAM,
+    STATUS_NO_SUCH_PRIVILEGE, STATUS_PRIVILEGE_NOT_HELD,
 };
 use windows::Win32::Security::{
     AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, SE_PRIVILEGE_ENABLED,
@@ -17,63 +15,62 @@ use windows::Win32::Security::{
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 use windows::core::{PCWSTR, s, w};
 
 use crate::monitor::memory;
 use crate::platform::Handle;
 
-pub const WM_APP_CLEAN_DONE: u32 = WM_APP + 3;
 pub const CLEANUP_OPERATIONS: u8 = 6;
 
 #[derive(Clone, Copy, Debug, Default)]
-pub struct CleanupReport {
+pub struct Measurement {
+    pub total: u64,
+    pub available: u64,
     pub freed_bytes: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CleanupReport {
+    pub measurement: Option<Measurement>,
     pub completed: u8,
     pub last_error: i32,
 }
 
+impl CleanupReport {
+    pub fn success(self) -> bool {
+        self.completed == CLEANUP_OPERATIONS && self.last_error == 0 && self.measurement.is_some()
+    }
+}
+
 #[derive(Default)]
 pub struct Cleaner {
-    running: Arc<AtomicBool>,
-    result: Arc<Mutex<Option<CleanupReport>>>,
+    worker: Option<JoinHandle<CleanupReport>>,
 }
 
 impl Cleaner {
-    pub fn start(&self, hwnd: HWND) -> std::io::Result<bool> {
-        if self.running.swap(true, Ordering::AcqRel) {
+    pub fn start(&mut self) -> std::io::Result<bool> {
+        if self.worker.is_some() {
             return Ok(false);
         }
-        let target = hwnd.0 as usize;
-        let running = Arc::clone(&self.running);
-        let result = Arc::clone(&self.result);
-        let worker = thread::Builder::new()
-            .name("XiLan memory cleanup".into())
-            .spawn(move || {
-                let report = clean_memory();
-                *result.lock().unwrap_or_else(|error| error.into_inner()) = Some(report);
-                let _ = unsafe {
-                    PostMessageW(
-                        Some(HWND(target as _)),
-                        WM_APP_CLEAN_DONE,
-                        WPARAM(report.freed_bytes as u32 as usize),
-                        LPARAM((report.freed_bytes >> 32) as isize),
-                    )
-                };
-                running.store(false, Ordering::Release);
-            });
-        if let Err(error) = worker {
-            self.running.store(false, Ordering::Release);
-            return Err(error);
-        }
+        self.worker = Some(
+            thread::Builder::new()
+                .name("XiLan memory cleanup".into())
+                .spawn(clean_memory)?,
+        );
         Ok(true)
     }
 
-    pub fn take_result(&self) -> Option<CleanupReport> {
-        self.result
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .take()
+    // The thread handle wakes the UI's existing message wait. There is no HWND
+    // for a late completion to post to after the user exits.
+    pub fn handle(&self) -> Option<HANDLE> {
+        self.worker
+            .as_ref()
+            .map(|worker| HANDLE(worker.as_raw_handle()))
+    }
+
+    pub fn take_result(&mut self) -> Option<CleanupReport> {
+        let worker = self.worker.take()?;
+        Some(worker.join().unwrap_or_default())
     }
 }
 
@@ -206,9 +203,16 @@ fn clean_memory() -> CleanupReport {
     let set = unsafe { std::mem::transmute::<_, NtSetSystemInformation>(procedure) };
     report = execute_operations(set);
     if report.completed != 0 {
-        thread::sleep(Duration::from_millis(120));
+        // Sample at the end of the synchronous calls. Sleeping here also
+        // counts unrelated allocations and releases in the reported delta.
         match memory::status() {
-            Ok(after) => report.freed_bytes = after.ullAvailPhys.saturating_sub(baseline),
+            Ok(after) => {
+                report.measurement = Some(Measurement {
+                    total: after.ullTotalPhys,
+                    available: after.ullAvailPhys,
+                    freed_bytes: after.ullAvailPhys.saturating_sub(baseline),
+                })
+            }
             Err(error) => report.last_error = error.code().0,
         }
     }

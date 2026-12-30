@@ -10,7 +10,7 @@
 
 [![Platform](https://img.shields.io/badge/Windows-11%20%7C%2010%2020H2%2B-0078D6?logo=windows)](https://github.com/GitXMING/XiLan/releases/latest)
 [![Rust](https://img.shields.io/badge/Rust-Edition%202024-DEA584?logo=rust)](https://www.rust-lang.org/)
-[![Release](https://img.shields.io/badge/Release-v1.0.0-2EA44F)](https://github.com/GitXMING/XiLan/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v1.0.1-2EA44F)](https://github.com/GitXMING/XiLan/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 
 </div>
@@ -58,7 +58,7 @@
 
 - **统一入口**：展开面板中的单色矢量图标清理按钮 + 系统托盘右键菜单「一键清理内存」。
 - **原生六项深度清理**：在后台异步线程调用 `ntdll.dll!NtSetSystemInformation`，依次执行进程工作集清理（Working Sets）、系统文件缓存清理（System File Cache）、修改页列表刷新（Modified Page List）、备用页列表清理（Standby List）、低优先级备用页清理（Low Priority Standby List）以及物理内存页合并（Combine Memory Lists）。
-- **无阻塞实时反馈**：清理期间不卡顿 UI，完成后即时展示本次实际释放量并平滑回弹恢复。
+- **无阻塞轻量后台交互**：从面板点击即刻响应并立即收起回监控条 / 侧边摘要，不再锁定全屏弹窗或阻塞悬停、拖拽与形态切换（托盘菜单触发则保持当前形态不变）；清理执行期间在 `MEM` 区域与浮动气泡上以轻量时钟图标提示状态，完成后原位短暂反馈实际释放量（或异常提示）并即时刷新内存读数。
 
 ### 3. 液态玻璃质感与灵动岛 / 侧边自由交互
 
@@ -92,11 +92,11 @@
 
 ## 实测性能指标
 
-以下数据基于 `v1.0.0` Release 产物在 Windows 11 实机环境测得：
+以下数据基于 `v1.0.1` Release 产物在 Windows 11 实机环境测得：
 
 | 指标维度 | 实测表现 |
 | --- | --- |
-| **二进制体积** | 单文件绿色 `.exe` 约 **659 KB**（674,816 字节），零外部 DLL / Runtime 依赖；内嵌 10 档 16–256px 矢量导出图标、Windows **Segment Heap**、`PerMonitorV2` 与 `requireAdministrator` 清单 |
+| **二进制体积** | 单文件绿色 `.exe` 约 **661 KB**（676,352 字节），零外部 DLL / Runtime 依赖；内嵌 10 档 16–256px 矢量导出图标、Windows **Segment Heap**、`PerMonitorV2` 与 `requireAdministrator` 清单 |
 | **常驻内存占用** | 精简态约 **7.5 MiB**，展开态约 **9.5 MiB**，连续交互与展开收回后可回落至约 **8.5 MiB** |
 | **静置 CPU 占用** | **< 0.05%**（静止停帧，仅 1Hz 采样刷新） |
 | **显示与系统支持** | Windows 11 / Windows 10 20H2+，完整支持多显示器与高 DPI 缩放（100%–200%） |
@@ -107,7 +107,7 @@
 
 ### 直接下载使用
 
-1. 前往 [GitHub Releases](https://github.com/GitXMING/XiLan/releases/latest) 下载单文件版 `xilan.exe` 或压缩包 `XiLan-v1.0.0-win64.zip`。
+1. 前往 [GitHub Releases](https://github.com/GitXMING/XiLan/releases/latest) 下载单文件版 `xilan.exe` 或压缩包 `XiLan-v1.0.1-win64.zip`。
 2. 双击运行 `xilan.exe`，首次启动时在系统弹窗中确认管理员 UAC 授权（用于调用底层系统内存清理接口）。
 3. 如需开启**便携模式**（将配置保存在程序同目录），只需在 `xilan.exe` 同目录下新建一个空的 `config.toml` 文件即可。
 4. 如需开机免 UAC 静默自启，右键任务栏托盘图标勾选「开机静默自启（管理员）」。

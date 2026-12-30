@@ -79,7 +79,11 @@ impl Tray {
         item(
             1,
             if cleaning { MF_GRAYED } else { MF_ENABLED },
-            w!("一键清理内存"),
+            if cleaning {
+                w!("正在清理内存…")
+            } else {
+                w!("一键清理内存")
+            },
         )?;
         separator()?;
         item(2, checked(dock == DockMode::Top), w!("停靠顶部"))?;
