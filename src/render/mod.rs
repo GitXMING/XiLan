@@ -10,7 +10,7 @@ use crate::config::DockMode;
 use crate::monitor::MetricsSnapshot;
 use crate::state::{Feedback, IslandState, IslandUiState, ThemeMode};
 use composition::Composition;
-use spring::Spring;
+pub(crate) use spring::Spring;
 
 pub const TOP_WIDTH: f32 = 460.0;
 pub const TOP_HEIGHT: f32 = 236.0;
@@ -24,6 +24,7 @@ const ACTION_WIDTH: f32 = 34.0;
 const ACTION_STEP: f32 = 40.0;
 const TOOLBAR_WIDTH: f32 = ACTION_WIDTH + 2.0 * ACTION_STEP;
 const BUBBLE_SIZE: f32 = 34.0;
+pub(crate) const LIFT_SHIFT: f32 = 12.0;
 const SIDE_RADIUS: f32 = 18.0;
 const PANEL_WIDTH: f32 = 176.0;
 const EXPANDED_HEIGHT: f32 = 192.0;
@@ -87,6 +88,7 @@ pub struct Highlight {
 #[derive(Clone, Copy)]
 pub struct Frame {
     pub shape: Rect,
+    content_left: f32,
     pub dock: DockMode,
     view: crate::state::View,
     settled: bool,
@@ -96,6 +98,36 @@ pub struct Frame {
 }
 
 impl Frame {
+    // The screen edge clips 18 DIP of the docked outline. Uncover those two
+    // corners as the leading edge stretches. Only translate the contents.
+    pub(crate) fn pulled(mut self, lift: f32, scale: f32) -> Self {
+        if lift == 0.0 || self.dock == DockMode::Top {
+            return self;
+        }
+        let direction = if self.dock == DockMode::Left {
+            1.0
+        } else {
+            -1.0
+        };
+        let shift = (LIFT_SHIFT * lift * scale).round() / scale;
+        self.content_left += direction * shift;
+        let rect = &mut self.shape;
+        // Blend the bubble's short stretch into the side outline if the
+        // pointer catches it while the view is still changing.
+        let side = reveal(rect.h, BUBBLE_SIZE, SUMMARY_HEIGHT);
+        let back = (SIDE_RADIUS + 6.0) * reveal(lift, 0.15, 1.0);
+        let front = (LIFT_SHIFT + 6.0) * lift;
+        let stretch = if self.dock == DockMode::Left {
+            back
+        } else {
+            -front
+        };
+        rect.x += (direction * shift - 2.0 * lift) * (1.0 - side) + stretch * side;
+        rect.w += 4.0 * lift * (1.0 - side) + (front - back) * side;
+        rect.radius += 4.0 * lift * side;
+        self
+    }
+
     pub fn summary_opacity(self) -> f32 {
         reveal(self.shape.h, 173.0, SUMMARY_HEIGHT) * (1.0 - reveal(self.details, 0.0, 0.4))
     }
@@ -153,7 +185,7 @@ impl Frame {
     }
 
     pub fn side_inner_left(self) -> f32 {
-        self.shape.x.max(0.0)
+        self.content_left
     }
 }
 
@@ -273,6 +305,7 @@ impl Motion {
             DockMode::Right => SIDE_WIDTH - self.width.value + self.slide.value,
         };
         Frame {
+            content_left: x.max(0.0),
             shape: Rect::new(
                 x,
                 self.top.value,
@@ -324,6 +357,10 @@ impl Renderer {
     pub fn resize(&mut self, width: i32, height: i32) {
         self.composition.resize(width, height)
     }
+
+    pub(crate) fn trim(&self) {
+        self.composition.trim();
+    }
 }
 
 #[cfg(test)]
@@ -354,6 +391,43 @@ mod tests {
             assert_eq!(busy[2].1, Action::Cleaning);
             state.finish_cleanup(CleanupReport::default(), Instant::now());
             assert_eq!(motion.frame(&state).buttons().map(Option::unwrap), controls);
+        }
+    }
+
+    #[test]
+    fn pulled_sides_mirror_the_glass_and_keep_the_button_grid() {
+        use crate::state::View;
+        let frame = |dock, view| {
+            let mut state = IslandState::new(dock);
+            state.view = view;
+            let mut motion = Motion::new(dock);
+            motion.target(&state);
+            motion.step(1.0);
+            motion.frame(&state)
+        };
+        for view in [View::Compact, View::Expanded, View::Bubble] {
+            let left = frame(DockMode::Left, view);
+            let right = frame(DockMode::Right, view);
+            for scale in [1.0, 1.25, 1.5, 2.0] {
+                for i in 0..=24 {
+                    let lift = i as f32 / 24.0;
+                    let a = left.pulled(lift, scale);
+                    let b = right.pulled(lift, scale);
+                    assert!((a.shape.x + a.shape.w + b.shape.x - SIDE_WIDTH).abs() < 0.001);
+                    assert_eq!(a.shape.h, left.shape.h);
+                    assert_eq!(a.shape.w, b.shape.w);
+                    if lift == 1.0 {
+                        assert!(a.shape.x >= 6.0 && a.shape.x + a.shape.w <= SIDE_WIDTH - 6.0);
+                    }
+                    for pulled in [a, b] {
+                        for (button, _) in pulled.buttons().into_iter().flatten() {
+                            let center = button.x + button.w / 2.0;
+                            let y = button.y + button.h / 2.0;
+                            assert!(pulled.shape.contains(center, y));
+                        }
+                    }
+                }
+            }
         }
     }
 

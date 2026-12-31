@@ -247,13 +247,17 @@ impl Composition {
         result.and(completed)?;
         let collapsed = side_collapsed(&mut self.side_view, frame);
         if shrunk || collapsed {
-            // Release unused glyph textures and transient render targets after EndDraw.
-            unsafe { self.device.ClearResources(0) };
-            if let Ok(device) = self.dxgi.cast::<IDXGIDevice3>() {
-                unsafe { device.Trim() };
-            }
+            self.trim();
         }
         Ok(())
+    }
+
+    // Only discard unused glyph textures and transient targets between draws.
+    pub(super) fn trim(&self) {
+        unsafe { self.device.ClearResources(0) };
+        if let Ok(device) = self.dxgi.cast::<IDXGIDevice3>() {
+            unsafe { device.Trim() };
+        }
     }
 }
 

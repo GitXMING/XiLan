@@ -25,8 +25,8 @@ use crate::cleaner::{Cleaner, CleanupReport};
 use crate::config::{Config, DockMode};
 use crate::monitor::{MetricsSnapshot, Monitor, WM_APP_METRICS_UPDATED};
 use crate::render::{
-    Action, Frame, Highlight, Motion, Renderer, SIDE_HEIGHT, SIDE_WIDTH, TOP_HEIGHT, TOP_WIDTH,
-    theme,
+    Action, Frame, Highlight, LIFT_SHIFT, Motion, Renderer, SIDE_HEIGHT, SIDE_WIDTH, Spring,
+    TOP_HEIGHT, TOP_WIDTH, theme,
 };
 use crate::state::{IslandState, ThemeMode};
 
@@ -608,6 +608,54 @@ impl Press {
     }
 }
 
+// The first 16 DIP are taken up by the glass itself. Give back the last
+// 4 DIP of resistance gradually so the grabbed field follows the cursor.
+fn side_pull(distance: f32, vertical: f32) -> (f32, f32) {
+    let lift = distance.max((vertical * 0.2).min(4.0)).clamp(0.0, 16.0) / 16.0;
+    let tension = ((32.0 - distance) * 0.25).clamp(0.0, 4.0);
+    (lift, (distance - LIFT_SHIFT - tension).max(0.0))
+}
+
+struct Snap {
+    from: Placement,
+    to: Placement,
+    lift: f32,
+    remaining: Spring,
+}
+
+impl Snap {
+    fn new(from: Placement, to: Placement, lift: f32) -> Self {
+        let mut remaining = Spring::new(100.0);
+        remaining.target = 0.0;
+        Self {
+            from,
+            to,
+            lift,
+            remaining,
+        }
+    }
+
+    fn step(&mut self, seconds: f32) -> (Placement, f32) {
+        self.remaining.step(seconds * 1.6);
+        let fraction = self.remaining.value / 100.0;
+        // Retract the trailing corners only after the window reaches the edge.
+        // Reflect a small overshoot inwards, even after a long throw.
+        let dx = self.from.x - self.to.x;
+        let inset = LIFT_SHIFT * self.to.scale;
+        let travel = (dx.abs() as f32 + self.lift * inset) * fraction;
+        let gap = if travel < 0.0 {
+            (-travel).min(3.0 * self.to.scale)
+        } else {
+            travel
+        };
+        let mut place = self.to;
+        let lift = (gap / inset).min(self.lift);
+        place.x += dx.signum() * (gap - lift * inset).round() as i32;
+        place.y += ((self.from.y - place.y) as f32 * fraction.abs()).round() as i32;
+        (place, lift)
+    }
+}
+
 struct FrameTimer(Option<Handle>);
 
 impl FrameTimer {
@@ -674,6 +722,8 @@ struct App {
     config: Config,
     state: IslandState,
     motion: Motion,
+    lift: f32,
+    snap: Option<Snap>,
     display: Display,
     place: Placement,
     theme: ThemeMode,
@@ -731,6 +781,8 @@ impl App {
             metrics: MetricsSnapshot::default(),
             state: IslandState::new(config.dock_mode),
             motion: Motion::new(config.dock_mode),
+            lift: 0.0,
+            snap: None,
             config,
             display,
             place,
@@ -792,7 +844,7 @@ impl App {
             }
             if timer.wait(
                 deadline.saturating_duration_since(Instant::now()),
-                self.next_frame.is_some(),
+                self.next_frame.is_some() || self.press.is_some(),
                 self.cleaner.handle(),
             )? && let Some(report) = self.cleaner.take_result()
             {
@@ -807,7 +859,9 @@ impl App {
     }
 
     fn frame(&self) -> Frame {
-        self.motion.frame(&self.state)
+        self.motion
+            .frame(&self.state)
+            .pulled(self.lift, self.place.scale)
     }
 
     fn action_at(&self, point: POINT) -> Option<Action> {
@@ -875,6 +929,9 @@ impl App {
             Event::Layout if self.press.is_some_and(|press| press.moved) => {}
             Event::Layout | Event::ResetRenderer => {
                 self.cancel_press()?;
+                self.snap = None;
+                self.lift = 0.0;
+                self.dirty = true;
                 self.display = Display::resolve(&self.config.monitor_device)?;
                 self.set_place(
                     self.display
@@ -901,9 +958,16 @@ impl App {
                     if !self.state.suppressed && frame.shape.contains(local.0, local.1) {
                         unsafe { SetCapture(self.windows.input.0) };
                         if unsafe { GetCapture() } == self.windows.input.0 {
+                            // A new press can interrupt a snap halfway home.
+                            let shift = self.lift * LIFT_SHIFT;
+                            let grab_x = match self.state.dock {
+                                DockMode::Left => local.0 - shift,
+                                DockMode::Right => local.0 + shift,
+                                DockMode::Top => local.0,
+                            };
                             self.press = Some(Press {
                                 point,
-                                offset: local,
+                                offset: (grab_x, local.1),
                                 action: self.action_at(point),
                                 moved: false,
                                 threshold: 4.0 * self.place.scale,
@@ -968,7 +1032,7 @@ impl App {
                 if self.state.dock == dock {
                     self.state.dock_at(dock);
                 }
-                self.dock(dock, self.display, ratio)?;
+                self.dock(dock, self.display, ratio, false)?;
             }
             Action::Collapse => self.state.click_side(),
             Action::Minimize => self.state.minimize(),
@@ -1039,19 +1103,34 @@ impl App {
         self.state.update(now, hovered, self.press.is_some());
         self.dirty |= previous != (self.state.view, self.state.feedback.is_some());
         self.motion.target(&self.state);
-        if self.motion.animating() && self.next_frame.is_none() {
+        if self.animating() && self.next_frame.is_none() {
             self.last_step = now;
             self.next_frame = Some(now + self.display.frame_period);
         }
         if self.next_frame.is_some_and(|next| now >= next) {
-            self.motion
-                .step(now.saturating_duration_since(self.last_step).as_secs_f32());
+            let elapsed = now.saturating_duration_since(self.last_step).as_secs_f32();
+            if let Some(snap) = &mut self.snap
+                && self.press.is_none()
+            {
+                let (place, lift) = snap.step(elapsed);
+                if !snap.remaining.animating() {
+                    // The outline can settle on its last pixel well before the
+                    // spring stops. Release the drag resources without redrawing it.
+                    if snap.lift > 0.0
+                        && let Some(renderer) = &self.renderer
+                    {
+                        renderer.trim();
+                    }
+                    self.snap = None;
+                }
+                self.move_pulled(place, lift)?;
+            }
+            if self.motion.animating() {
+                self.motion.step(elapsed);
+                self.dirty = true;
+            }
             self.last_step = now;
-            self.next_frame = self
-                .motion
-                .animating()
-                .then(|| now + self.display.frame_period);
-            self.dirty = true;
+            self.next_frame = self.animating().then(|| now + self.display.frame_period);
         }
         let action = self
             .cursor
@@ -1103,6 +1182,18 @@ impl App {
         Ok(())
     }
 
+    fn animating(&self) -> bool {
+        self.motion.animating() || (self.snap.is_some() && self.press.is_none())
+    }
+
+    fn move_pulled(&mut self, place: Placement, lift: f32) -> Result<()> {
+        let pixels = (LIFT_SHIFT * place.scale).round().max(1.0);
+        let lift = (lift * pixels).round() / pixels;
+        self.dirty |= self.lift != lift;
+        self.lift = lift;
+        self.set_place(place)
+    }
+
     fn drag(&mut self, point: POINT) -> Result<()> {
         let Some(press) = &mut self.press else {
             return Ok(());
@@ -1111,27 +1202,59 @@ impl App {
         if !press.moved || press.action.is_some() {
             return Ok(());
         }
-        let display = Display::near(point)?;
+        self.snap = None;
+        let bounds = self.display.bounds;
+        let display = if (bounds.left..bounds.right).contains(&point.x)
+            && (bounds.top..bounds.bottom).contains(&point.y)
+        {
+            self.display
+        } else {
+            Display::near(point)?
+        };
         let origin = self.state.dock;
         let mut place = display.place(origin, 0.0);
-        place.x = (point.x - (press.offset.0 * place.scale).round() as i32)
-            .clamp(display.bounds.left, display.bounds.right - place.width);
+        let x = point.x - (press.offset.0 * place.scale).round() as i32;
         place.y = (point.y - (press.offset.1 * place.scale).round() as i32)
             .clamp(display.bounds.top, display.bounds.bottom - place.height);
-        if origin == DockMode::Top && ((point.y - display.bounds.top) as f32) < 64.0 * display.scale
-        {
-            place.y = display.bounds.top;
-        } else if origin != DockMode::Top && press.along_side(display, point) {
-            place.x = display.place(origin, 0.0).x;
+        if origin == DockMode::Top {
+            place.x = x.clamp(display.bounds.left, display.bounds.right - place.width);
+            if ((point.y - display.bounds.top) as f32) < 64.0 * display.scale {
+                place.y = display.bounds.top;
+            }
+            return self.set_place(place);
+        }
+        if press.along_side(display, point) {
             place.y = place
                 .y
                 .clamp(display.work.top, display.work.bottom - place.height);
         }
-        self.set_place(place)
+        let sign = if origin == DockMode::Left { 1 } else { -1 };
+        let distance = (x - place.x) as f32 * sign as f32 / place.scale;
+        let vertical = (point.y - press.point.y).abs() as f32 / place.scale;
+        let (lift, travel) = side_pull(distance, vertical);
+        place.x += sign * (travel * place.scale).round() as i32;
+        // Clamp the actual silhouette, not the transparent half of the HWND.
+        let rect = self
+            .motion
+            .frame(&self.state)
+            .pulled(lift, place.scale)
+            .shape;
+        if origin == DockMode::Left {
+            place.x = place
+                .x
+                .min(display.bounds.right - ((rect.x + rect.w) * place.scale).ceil() as i32);
+        } else {
+            place.x = place
+                .x
+                .max(display.bounds.left - (rect.x * place.scale).floor() as i32);
+        }
+        self.move_pulled(place, lift)
     }
 
     fn cancel_press(&mut self) -> Result<()> {
         if self.press.take().is_some() {
+            self.snap = None;
+            self.lift = 0.0;
             if unsafe { GetCapture() } == self.windows.input.0 {
                 let _ = unsafe { ReleaseCapture() };
             }
@@ -1158,7 +1281,7 @@ impl App {
             if press.action.is_none() {
                 let display = Display::near(point)?;
                 let (dock, ratio) = press.target(display, point, self.state.dock);
-                self.dock(dock, display, ratio)?;
+                self.dock(dock, display, ratio, true)?;
             }
         } else if allow_click && press.action == self.action_at(point) {
             if let Some(action) = press.action {
@@ -1173,11 +1296,30 @@ impl App {
         Ok(())
     }
 
-    fn dock(&mut self, dock: DockMode, display: Display, ratio: f32) -> Result<()> {
-        self.set_place(display.place(dock, ratio))?;
+    fn dock(&mut self, dock: DockMode, display: Display, ratio: f32, dragged: bool) -> Result<()> {
+        let target = display.place(dock, ratio);
+        let mut from = self.place;
+        let mut lift = self.lift;
+        self.snap = None;
         if self.state.dock != dock {
             self.motion = Motion::new(dock);
             self.state.dock_at(dock);
+            from = target;
+            if dock == DockMode::Top {
+                lift = 0.0;
+                from.y += (12.0 * target.scale).round() as i32;
+            } else {
+                lift = 1.0;
+            }
+        }
+        if dragged
+            && from.scale == target.scale
+            && (from.x != target.x || from.y != target.y || lift > 0.0)
+        {
+            self.snap = Some(Snap::new(from, target, lift));
+            self.move_pulled(from, lift)?;
+        } else {
+            self.move_pulled(target, 0.0)?;
         }
         self.display = display;
         self.config.dock_mode = dock;
@@ -1251,6 +1393,54 @@ mod tests {
             press.track(POINT { x: 82, y: 218 });
             press.track(press.point);
             assert!(press.moved);
+        }
+    }
+
+    #[test]
+    fn pull_tracks_the_grab_without_a_jump_at_the_docking_threshold() {
+        let mut previous = 0.0;
+        for step in 0..300 {
+            let distance = step as f32 / 4.0;
+            let (lift, travel) = side_pull(distance, 0.0);
+            let position = travel + LIFT_SHIFT * lift;
+            assert!((0.0..=0.32).contains(&(position - previous)));
+            assert!((0.0..=4.0).contains(&(distance - position)));
+            if distance >= 32.0 {
+                assert_eq!(position, distance);
+            }
+            previous = position;
+        }
+        assert_eq!(side_pull(-100.0, 90.0), (0.25, 0.0));
+    }
+
+    #[test]
+    fn snap_finishes_on_pixel_bounds_at_all_refresh_rates() {
+        for hz in [60, 120, 144, 240] {
+            for dx in [-2100, -100, 0, 100, 2100] {
+                let target = Placement {
+                    x: -2180,
+                    y: 40,
+                    width: 318,
+                    height: 345,
+                    scale: 1.5,
+                };
+                let mut from = target;
+                from.x += dx;
+                from.y += 48;
+                let mut snap = Snap::new(from, target, 1.0);
+                for _ in 0..hz / 2 {
+                    let (place, lift) = snap.step(1.0 / hz as f32);
+                    assert!((0.0..=1.0).contains(&lift));
+                    assert!((target.y..=from.y).contains(&place.y));
+                    assert!((from.x.min(target.x)..=from.x.max(target.x)).contains(&place.x));
+                    if place.x != target.x {
+                        assert_eq!(lift, 1.0);
+                    }
+                }
+                assert!(!snap.remaining.animating());
+                let (place, lift) = snap.step(1.0);
+                assert_eq!((place.x, place.y, lift), (target.x, target.y, 0.0));
+            }
         }
     }
 

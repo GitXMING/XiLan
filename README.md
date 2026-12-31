@@ -10,7 +10,7 @@
 
 [![Platform](https://img.shields.io/badge/Windows-11%20%7C%2010%2020H2%2B-0078D6?logo=windows)](https://github.com/GitXMING/XiLan/releases/latest)
 [![Rust](https://img.shields.io/badge/Rust-Edition%202024-DEA584?logo=rust)](https://www.rust-lang.org/)
-[![Release](https://img.shields.io/badge/Release-v1.0.2-2EA44F)](https://github.com/GitXMING/XiLan/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v1.0.3-2EA44F)](https://github.com/GitXMING/XiLan/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 
 </div>
@@ -66,7 +66,8 @@
 - **系统主题与透明度自适应**：监听 Windows 设置变化，自动跟随 `SystemUsesLightTheme`（深浅色切换）与 `EnableTransparency`（开启/关闭透明效果回退）。
 - **顶部自由横向拖拽**：按住顶部胶囊的非按钮区域即可自由左右拖动并持久化记忆水平位置（`top_x_ratio`），悬停自动展开详情面板。
 - **侧边停靠三形态**：将窗口拖至屏幕左/右边缘 `< 48 DIP` 或点击左右停靠图标按钮即可自动贴边；侧边默认展示**竖向摘要**（包含 CPU / 内存 / GPU 占比与实时上下行网速），点击即可展开**完整详情面板**，点击底部减号按钮可**手动收起为浮动气泡**，点击气泡随时恢复。
-- **无干扰桌面体验与主动资源回收**：胶囊外透明区域 **100% 鼠标穿透**；每 **500ms** 自动检测全屏游戏或视频并避让隐藏；采用按需渲染管线，动画静止后立即停帧，并在顶部回缩、侧边详情收起或切换至浮动气泡静止后主动回收闲置 Direct2D / DXGI 图形缓存。
+- **侧边拖动与回弹**　按住侧栏或气泡的非按钮区域，移动达到 `4 DIP` 即可拖动。向屏幕中央拉时，玻璃轮廓会逐渐露出圆角并跟随指针。松手后面板回弹贴边，途中可以再次抓住。沿边上下拖动可调整并保存高度，按 `Esc` 可取消。
+- **无干扰桌面体验与主动资源回收**：胶囊外透明区域 **100% 鼠标穿透**；每 **500ms** 自动检测全屏游戏或视频并避让隐藏；采用按需渲染管线，动画静止后立即停帧，并在侧边回弹、顶部回缩、侧边详情收起或气泡切换结束后主动回收闲置 Direct2D / DXGI 图形缓存。
 
 ### 4. 系统集成与配置持久化
 
@@ -92,12 +93,12 @@
 
 ## 实测性能指标
 
-以下数据基于 `v1.0.2` Release 产物在 Windows 11 实机环境测得：
+`v1.0.3` 的文件大小取自 Windows x64 发行版。内存与 CPU 数据来自 Windows 11 上的隔离 Release 测试（150% 缩放，32 个逻辑处理器）。
 
 | 指标维度 | 实测表现 |
 | --- | --- |
-| **二进制体积** | 单文件绿色 `.exe` 约 **661 KB**（676,864 字节），零外部 DLL / Runtime 依赖；内嵌 10 档 16–256px 矢量导出图标、Windows **Segment Heap**、`PerMonitorV2` 与 `requireAdministrator` 清单 |
-| **常驻内存占用** | 精简态冷启约 **7.5 MiB**，展开态约 **9.4–9.5 MiB**；侧边摘要与气泡收起静止后主动回收闲置图形资源，侧边摘要静置约 **8.4–8.5 MiB**，浮动气泡模式约 **7.8 MiB** |
+| **二进制体积** | 单文件绿色 `.exe` 约 **663.5 KiB**（679,424 字节），零外部 DLL / Runtime 依赖；内嵌 10 档 16–256px 矢量导出图标、Windows **Segment Heap**、`PerMonitorV2` 与 `requireAdministrator` 清单 |
+| **常驻内存占用** | 专用工作集中位数为侧栏冷启动静置 **7.48 MiB**，8 轮拖动和 4 轮开合后静置 **8.55 MiB**，收为气泡后静置 **7.64 MiB** |
 | **静置 CPU 占用** | **< 0.05%**（静止停帧，仅 1Hz 采样刷新） |
 | **显示与系统支持** | Windows 11 / Windows 10 20H2+，完整支持多显示器与高 DPI 缩放（100%–200%） |
 
@@ -107,7 +108,7 @@
 
 ### 直接下载使用
 
-1. 前往 [GitHub Releases](https://github.com/GitXMING/XiLan/releases/latest) 下载单文件版 `xilan.exe` 或压缩包 `XiLan-v1.0.2-win64.zip`。
+1. 前往 [GitHub Releases](https://github.com/GitXMING/XiLan/releases/latest) 下载单文件版 `xilan.exe` 或压缩包 `XiLan-v1.0.3-win64.zip`。
 2. 双击运行 `xilan.exe`，首次启动时在系统弹窗中确认管理员 UAC 授权（用于调用底层系统内存清理接口）。
 3. 如需开启**便携模式**（将配置保存在程序同目录），只需在 `xilan.exe` 同目录下新建一个空的 `config.toml` 文件即可。
 4. 如需开机免 UAC 静默自启，右键任务栏托盘图标勾选「开机静默自启（管理员）」。
